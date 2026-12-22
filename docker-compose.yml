@@ -27,6 +27,9 @@ services:
       RAM_THRESHOLD: ${RAM_THRESHOLD:-85}
       DISK_THRESHOLD: ${DISK_THRESHOLD:-90}
       ALERT_COOLDOWN_SECONDS: ${ALERT_COOLDOWN_SECONDS:-300}
+      # --- API access ---
+      API_KEY: ${API_KEY:-}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8000}
       # --- optional Telegram notifications ---
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
@@ -60,6 +63,7 @@ services:
         condition: service_healthy
     environment:
       API_URL: http://api:8000/api/metrics
+      API_KEY: ${API_KEY:-}
       CURL_TIMEOUT: "5"
       SERVICE_LIST: "cron ssh docker"
       CPU_SAMPLE_SECONDS: "1"

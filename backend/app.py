@@ -12,7 +12,7 @@ Run locally:
     uvicorn backend.app:app --host 0.0.0.0 --port 8000 --reload
 
 Environment variables (see .env.example):
-    DB_PATH, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+    DB_PATH, API_KEY, CORS_ORIGIN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
     CPU_THRESHOLD, RAM_THRESHOLD, DISK_THRESHOLD, ALERT_COOLDOWN_SECONDS
 """
 
@@ -28,11 +28,12 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from secrets import compare_digest
 from typing import Any, Dict, List, Literal, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
@@ -98,6 +99,8 @@ class Settings:
     TELEGRAM_TIMEOUT: float = _env_float("TELEGRAM_TIMEOUT", 5.0)
 
     HISTORY_LIMIT_MAX: int = _env_int("HISTORY_LIMIT_MAX", 1000)
+    API_KEY: str = os.getenv("API_KEY", "")
+    CORS_ORIGIN: str = os.getenv("CORS_ORIGIN", "http://localhost:8000")
 
     @property
     def thresholds(self) -> Dict[str, float]:
@@ -260,8 +263,8 @@ class MetricIn(BaseModel):
     disk: DiskBlock = DiskBlock()
     uptime: UptimeBlock = UptimeBlock()
     load_average: LoadBlock = LoadBlock()
-    top_processes: List[ProcessEntry] = Field(default_factory=list)
-    services: Dict[str, str] = Field(default_factory=dict)
+    top_processes: List[ProcessEntry] = Field(default_factory=list, max_length=50)
+    services: Dict[str, str] = Field(default_factory=dict, max_length=50)
 
     @field_validator("hostname")
     @classmethod
@@ -315,8 +318,13 @@ def evaluate_alerts(
     """
     Compare a snapshot against the configured thresholds and persist one alert
     row per breached metric (subject to the cooldown window).
-    Returns the list of newly created alerts.
+    Returns the list of newly created alerts; the caller commits the transaction.
     """
+    # Ingestion's metric INSERT already holds the write lock. Otherwise, take
+    # it before reading the cooldown so another writer cannot race the insert.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
     values = {"cpu": cpu, "ram": ram, "disk": disk}
     cooldown_since = iso(utcnow() - timedelta(seconds=settings.ALERT_COOLDOWN_SECONDS))
     created: List[Dict[str, Any]] = []
@@ -351,8 +359,6 @@ def evaluate_alerts(
             }
         )
 
-    if created:
-        conn.commit()
     return created
 
 
@@ -474,9 +480,9 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],          # dashboard is served same-origin; open for LAN tools
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[settings.CORS_ORIGIN],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
 
 
@@ -490,10 +496,15 @@ async def sqlite_error_handler(request: Request, exc: sqlite3.Error):
     )
 
 
+async def require_api_key(api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> None:
+    if settings.API_KEY and not compare_digest((api_key or "").encode(), settings.API_KEY.encode()):
+        raise HTTPException(status_code=401, detail="Missing or invalid API key")
+
+
 # ---------------------------------------------------------------------------
 # API: ingest
 # ---------------------------------------------------------------------------
-@app.post("/api/metrics", status_code=201)
+@app.post("/api/metrics", status_code=201, dependencies=[Depends(require_api_key)])
 async def create_metric(payload: MetricIn) -> Dict[str, Any]:
     """
     Store one metric snapshot, evaluate thresholds, and notify if breached.
@@ -682,7 +693,7 @@ def _spike_processes() -> List[Dict[str, Any]]:
     ]
 
 
-@app.post("/api/simulate-spike", status_code=201)
+@app.post("/api/simulate-spike", status_code=201, dependencies=[Depends(require_api_key)])
 async def simulate_spike() -> Dict[str, Any]:
     """
     Inject a synthetic high-CPU/high-RAM/high-disk snapshot so alerting can be
@@ -698,7 +709,8 @@ async def simulate_spike() -> Dict[str, Any]:
 
     with closing(get_db()) as conn:
         host_row = conn.execute(
-            "SELECT hostname, ram_total_mb, uptime_seconds FROM metrics ORDER BY id DESC LIMIT 1"
+            """SELECT hostname, ram_total_mb, uptime_seconds FROM metrics
+               WHERE hostname NOT LIKE '%-spike' ORDER BY id DESC LIMIT 1"""
         ).fetchone()
         hostname = (host_row["hostname"] if host_row else "simulated-host") + "-spike"
         total_mb = int(host_row["ram_total_mb"]) if host_row and host_row["ram_total_mb"] else 16384

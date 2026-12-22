@@ -18,6 +18,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -49,6 +50,8 @@ def make_client(tmp_path, monkeypatch):
             "RAM_THRESHOLD": "85",
             "DISK_THRESHOLD": "90",
             "HISTORY_LIMIT_MAX": "1000",
+            "API_KEY": "",
+            "CORS_ORIGIN": "http://localhost:8000",
             "TELEGRAM_BOT_TOKEN": "",
             "TELEGRAM_CHAT_ID": "",
         }
@@ -111,6 +114,46 @@ def test_ingest_valid_snapshot(client):
     body = res.json()
     assert body["status"] == "ok"
     assert body["alerts_created"] == 0
+
+
+@pytest.mark.parametrize("path", ["/api/metrics", "/api/simulate-spike"])
+def test_post_requires_configured_api_key(make_client, path):
+    client = make_client(API_KEY="test-key")
+    assert client.post(path, json=SAMPLE).status_code == 401
+    assert client.post(path, json=SAMPLE, headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.get("/api/metrics/latest").json()["status"] == "empty"
+    assert client.post(path, json=SAMPLE, headers={"X-API-Key": "test-key"}).status_code == 201
+
+
+def test_cors_preflight_allows_only_configured_origin(make_client):
+    origin = "https://monitor.example.test"
+    client = make_client(API_KEY="test-key", CORS_ORIGIN=origin)
+    headers = {
+        "Origin": origin,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "Content-Type, X-API-Key",
+    }
+    allowed = client.options("/api/metrics", headers=headers)
+    assert allowed.status_code == 200
+    assert allowed.headers["access-control-allow-origin"] == origin
+    assert allowed.headers["access-control-allow-methods"] == "GET, POST"
+
+    blocked = client.options("/api/metrics", headers={**headers, "Origin": "http://localhost:8000"})
+    assert blocked.status_code == 400
+    assert "access-control-allow-origin" not in blocked.headers
+
+
+@pytest.mark.parametrize("field,items", [
+    ("top_processes", SAMPLE["top_processes"][:1] * 51),
+    ("services", {f"service-{i}": "active" for i in range(51)}),
+])
+def test_metric_collection_length_limits(client, field, items):
+    at_limit = items[:50] if isinstance(items, list) else dict(list(items.items())[:50])
+    assert client.post("/api/metrics", json={field: at_limit}).status_code == 201
+
+    response = client.post("/api/metrics", json={field: items})
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", field]
 
 
 def test_latest_is_empty_on_first_boot(client):
@@ -230,6 +273,16 @@ def test_cooldown_suppresses_duplicate_alerts(make_client):
     assert second.json()["alerts_created"] == 0
 
 
+def test_concurrent_ingest_only_alerts_once(make_client):
+    client = make_client(ALERT_COOLDOWN_SECONDS=300)
+    payload = spike_payload(cpu=95, ram=10, disk=10)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        responses = list(executor.map(lambda _: client.post("/api/metrics", json=payload), range(4)))
+    assert all(response.status_code == 201 for response in responses)
+    assert sorted(response.json()["alerts_created"] for response in responses) == [0, 0, 0, 1]
+    assert client.get("/api/alerts").json()["count"] == 1
+
+
 def test_cooldown_is_scoped_per_host(make_client):
     client = make_client(ALERT_COOLDOWN_SECONDS=300)
     a = client.post("/api/metrics", json=spike_payload(cpu=95, ram=10, disk=10, host="host-a"))
@@ -337,6 +390,17 @@ def test_simulate_spike_creates_alerts(client):
     body = res.json()
     assert body["simulated"]["cpu"] > 80
     assert body["alerts_created"] >= 1
+
+
+@pytest.mark.parametrize("seed_host", [False, True])
+def test_repeated_spikes_reuse_the_same_hostname(client, seed_host):
+    if seed_host:
+        assert client.post("/api/metrics", json=SAMPLE).status_code == 201
+    expected = (SAMPLE["hostname"] if seed_host else "simulated-host") + "-spike"
+    for _ in range(3):
+        response = client.post("/api/simulate-spike")
+        assert response.status_code == 201
+        assert response.json()["simulated"]["hostname"] == expected
 
 
 def test_simulated_spike_respects_high_custom_thresholds(make_client):

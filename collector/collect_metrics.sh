@@ -351,8 +351,6 @@ get_services() {
 # Main
 # ---------------------------------------------------------------------------
 main() {
-  get_cpu_usage >/dev/null 2>&1 || true   # warm-up (ensures /proc/stat readable)
-
   local cpu_percent
   cpu_percent="$(get_cpu_usage 2>/dev/null)"
   cpu_percent="$(num_or "$cpu_percent" 0)"
@@ -430,10 +428,15 @@ JSON
     return 1
   fi
 
+  local -a auth_headers=()
+  if [ -n "${API_KEY:-}" ]; then
+    auth_headers=(-H "X-API-Key: ${API_KEY}")
+  fi
+
   local response http_code
   response="$(printf '%s' "$payload" | curl -sS -f \
       --connect-timeout "$CURL_TIMEOUT" --max-time "$CURL_TIMEOUT" \
-      -H 'Content-Type: application/json' \
+      -H 'Content-Type: application/json' "${auth_headers[@]}" \
       -X POST --data-binary @- \
       -w '\n%{http_code}' "$API_URL" 2>&1)"
   local curl_rc=$?
