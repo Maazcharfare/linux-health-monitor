@@ -156,7 +156,7 @@
       <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-edge">
         <div id="cpuBar" class="gauge-bar h-full w-0 rounded-full bg-ok"></div>
       </div>
-      <p class="mt-2 font-mono text-[11px] text-muted" id="cpuSub">threshold 80%</p>
+      <p class="mt-2 font-mono text-[11px] text-muted" id="cpuSub">awaiting first snapshot</p>
     </article>
 
     <!-- RAM -->
@@ -190,7 +190,7 @@
       <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-edge">
         <div id="diskBar" class="gauge-bar h-full w-0 rounded-full bg-ok"></div>
       </div>
-      <p class="mt-2 font-mono text-[11px] text-muted" id="diskSub">threshold 90%</p>
+      <p class="mt-2 font-mono text-[11px] text-muted" id="diskSub">awaiting first snapshot</p>
     </article>
 
     <!-- UPTIME -->
@@ -241,12 +241,16 @@
       <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 class="text-sm font-semibold tracking-tight">Resource Trends</h2>
-          <p class="font-mono text-[11px] text-muted">CPU &amp; RAM over the last <span id="chartWindow">30</span> samples</p>
+          <p class="font-mono text-[11px] text-muted">Last <span id="chartWindow">30</span> samples</p>
         </div>
-        <div class="flex items-center gap-3 font-mono text-[11px] text-muted">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-2 font-mono text-[11px] text-muted">
           <span class="inline-flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-accent"></span>CPU</span>
           <span class="inline-flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-ok"></span>RAM</span>
           <span class="inline-flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-warn/80"></span>Disk</span>
+          <a href="/api/metrics/export?format=csv" download
+             class="rounded-full border border-edge bg-panel px-3 py-1.5 font-sans text-[12px] font-medium text-ink transition hover:border-accent/50 hover:text-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+            Export CSV
+          </a>
         </div>
       </div>
       <div class="relative h-[300px] w-full">
@@ -322,7 +326,8 @@
   </section>
 
   <footer class="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-edge/70 pt-4 pb-2 font-mono text-[11px] text-muted">
-    <span>linux-health-monitor · FastAPI + SQLite · <span id="thresholdLabel">thresholds loading</span></span>
+    <span>Linux Health Monitor · FastAPI + SQLite</span>
+    <span id="thresholdLabel">Loading alert thresholds…</span>
     <span id="footerClock">—</span>
   </footer>
 </main>
@@ -359,7 +364,7 @@
 
   /** Colour for a percentage against its threshold. */
   const levelColor = (value, threshold) => {
-    if (value >= threshold) return 'crit';
+    if (value > threshold) return 'crit';
     if (value >= threshold * 0.85) return 'warn';
     return 'ok';
   };
@@ -671,7 +676,7 @@
             <span class="shrink-0 rounded border ${chip} px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wide">${critical ? 'crit' : 'warn'}</span>
           </div>
           <div class="mt-1 flex items-center justify-between font-mono text-[10px] text-muted">
-            <span>${String(a.hostname ?? '')}</span>
+            <span>${escapeHtml(a.hostname)}</span>
             <span title="${a.created_at ?? ''}">${timeAgo(a.created_at)}</span>
           </div>
         </div>`;
@@ -739,8 +744,9 @@
       ]);
 
       if (latest?.thresholds) state.thresholds = latest.thresholds;
+      const { cpu, ram, disk } = state.thresholds;
       setText('thresholdLabel',
-        `CPU>${state.thresholds.cpu}% RAM>${state.thresholds.ram}% Disk>${state.thresholds.disk}%`);
+        `Alert thresholds: CPU > ${cpu}% · RAM > ${ram}% · Disk > ${disk}%`);
 
       if (latest?.metric) {
         renderCards(latest.metric);

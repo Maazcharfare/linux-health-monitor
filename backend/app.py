@@ -18,6 +18,8 @@ Environment variables (see .env.example):
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import os
@@ -26,13 +28,13 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 # ---------------------------------------------------------------------------
@@ -68,6 +70,14 @@ def _env_int(name: str, default: int) -> int:
     return int(_env_float(name, float(default)))
 
 
+def _env_threshold(name: str, default: float) -> float:
+    value = _env_float(name, default)
+    if 0 <= value <= 100:
+        return value
+    log.warning("%s must be 0–100; using default %s", name, default)
+    return default
+
+
 class Settings:
     """Runtime configuration resolved once at import time."""
 
@@ -75,9 +85,9 @@ class Settings:
         os.getenv("DB_PATH", str(PROJECT_ROOT / "metrics.db"))
     ).expanduser()
 
-    CPU_THRESHOLD: float = _env_float("CPU_THRESHOLD", 80.0)
-    RAM_THRESHOLD: float = _env_float("RAM_THRESHOLD", 85.0)
-    DISK_THRESHOLD: float = _env_float("DISK_THRESHOLD", 90.0)
+    CPU_THRESHOLD: float = _env_threshold("CPU_THRESHOLD", 80.0)
+    RAM_THRESHOLD: float = _env_threshold("RAM_THRESHOLD", 85.0)
+    DISK_THRESHOLD: float = _env_threshold("DISK_THRESHOLD", 90.0)
 
     # Suppress duplicate alerts for the same metric within this window so a
     # sustained high CPU does not spam one alert per second.
@@ -88,6 +98,10 @@ class Settings:
     TELEGRAM_TIMEOUT: float = _env_float("TELEGRAM_TIMEOUT", 5.0)
 
     HISTORY_LIMIT_MAX: int = _env_int("HISTORY_LIMIT_MAX", 1000)
+
+    @property
+    def thresholds(self) -> Dict[str, float]:
+        return {"cpu": self.CPU_THRESHOLD, "ram": self.RAM_THRESHOLD, "disk": self.DISK_THRESHOLD}
 
     @property
     def telegram_enabled(self) -> bool:
@@ -318,7 +332,7 @@ def evaluate_alerts(
             log.debug("Alert for %s on %s suppressed by cooldown window", key, snap.hostname)
             continue
 
-        message = f"{label} usage {value:.1f}% exceeded threshold {threshold:.0f}%"
+        message = f"{label} usage {value:.2f}% exceeded threshold {threshold:g}%"
         cursor = conn.execute(
             """INSERT INTO alerts (metric_id, hostname, metric, value, threshold, message, severity, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -445,7 +459,7 @@ async def lifespan(app: FastAPI):
     else:
         log.info("Telegram notifications disabled (no token/chat id configured)")
     log.info(
-        "Thresholds -> CPU %.0f%% | RAM %.0f%% | Disk %.0f%%",
+        "Thresholds -> CPU %g%% | RAM %g%% | Disk %g%%",
         settings.CPU_THRESHOLD, settings.RAM_THRESHOLD, settings.DISK_THRESHOLD,
     )
     yield
@@ -568,11 +582,7 @@ async def latest_metric() -> Dict[str, Any]:
             "metric": None,
             "alerts": [],
             "alert_summary": {"total": 0, "critical": 0},
-            "thresholds": {
-                "cpu": settings.CPU_THRESHOLD,
-                "ram": settings.RAM_THRESHOLD,
-                "disk": settings.DISK_THRESHOLD,
-            },
+            "thresholds": settings.thresholds,
         }
 
     return {
@@ -580,40 +590,68 @@ async def latest_metric() -> Dict[str, Any]:
         "metric": row_to_metric(row),
         "alerts": alerts,
         "alert_summary": {"total": counts["total"], "critical": counts["critical"]},
-        "thresholds": {
-            "cpu": settings.CPU_THRESHOLD,
-            "ram": settings.RAM_THRESHOLD,
-            "disk": settings.DISK_THRESHOLD,
-        },
+        "thresholds": settings.thresholds,
     }
 
 
-@app.get("/api/metrics/history")
-async def metrics_history(limit: int = 30) -> Dict[str, Any]:
-    """
-    Ascending time-series for charting (oldest -> newest).
-    `limit` is clamped to [1, HISTORY_LIMIT_MAX] to keep payloads bounded.
-    """
-    limit = max(1, min(int(limit), settings.HISTORY_LIMIT_MAX))
+HISTORY_FIELDS = ("id", "timestamp", "cpu", "ram", "disk", "load_1")
+EXPORT_FIELDS = (*HISTORY_FIELDS, "hostname")
+
+
+def recent_metrics(limit: int) -> tuple[int, list[sqlite3.Row]]:
+    """Fetch the newest bounded window and return it in chronological order."""
+    limit = max(1, min(limit, settings.HISTORY_LIMIT_MAX))
     with closing(get_db()) as conn:
         rows = conn.execute(
-            "SELECT * FROM metrics ORDER BY collected_at DESC, id DESC LIMIT ?",
+            """SELECT id, collected_at AS timestamp, cpu_percent AS cpu,
+                      ram_percent AS ram, disk_percent AS disk, load_1, hostname
+               FROM metrics ORDER BY collected_at DESC, id DESC LIMIT ?""",
             (limit,),
         ).fetchall()
+    rows.reverse()
+    return limit, rows
 
-    series = list(reversed(rows))       # chronological for Chart.js
-    points = [
-        {
-            "id": r["id"],
-            "timestamp": r["collected_at"],
-            "cpu": r["cpu_percent"],
-            "ram": r["ram_percent"],
-            "disk": r["disk_percent"],
-            "load_1": r["load_1"],
-        }
-        for r in series
-    ]
+
+@app.get("/api/metrics/history")
+def metrics_history(limit: int = 30) -> Dict[str, Any]:
+    """Return the recent time series for charting, oldest to newest."""
+    limit, rows = recent_metrics(limit)
+    points = [{field: row[field] for field in HISTORY_FIELDS} for row in rows]
     return {"status": "ok", "count": len(points), "limit": limit, "data": points}
+
+
+def _csv_hostname(hostname: str) -> str:
+    # Spreadsheet apps can evaluate cells as formulas even when CSV-quoted.
+    if hostname.startswith(("\t", "\r", "\n")) or hostname.lstrip().startswith(
+        ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+    ):
+        return "'" + hostname
+    return hostname
+
+
+@app.get(
+    "/api/metrics/export",
+    responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}},
+)
+def export_metrics(format: Literal["csv", "json"] = "csv", limit: int = 100) -> Response:
+    """Download a bounded window of recent metric samples, oldest to newest."""
+    limit, rows = recent_metrics(limit)
+    headers = {
+        "Content-Disposition": f'attachment; filename="metrics.{format}"',
+        "Cache-Control": "no-store",
+    }
+    if format == "json":
+        return JSONResponse(
+            {"status": "ok", "count": len(rows), "limit": limit, "data": [dict(row) for row in rows]},
+            headers=headers,
+        )
+
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=EXPORT_FIELDS, quoting=csv.QUOTE_ALL)
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({**dict(row), "hostname": _csv_hostname(row["hostname"])})
+    return Response(output.getvalue(), media_type="text/csv", headers=headers)
 
 
 @app.get("/api/alerts")
@@ -648,12 +686,15 @@ def _spike_processes() -> List[Dict[str, Any]]:
 async def simulate_spike() -> Dict[str, Any]:
     """
     Inject a synthetic high-CPU/high-RAM/high-disk snapshot so alerting can be
-    verified end-to-end without stressing the host. Values are random but
-    always above every configured threshold.
+    verified end-to-end without stressing the host. A threshold of 100% cannot
+    be breached, so it won't produce a simulated alert.
     """
-    cpu = round(random.uniform(max(settings.CPU_THRESHOLD + 1, 82), 99.4), 2)
-    ram = round(random.uniform(max(settings.RAM_THRESHOLD + 1, 86), 98.9), 2)
-    disk = round(random.uniform(max(settings.DISK_THRESHOLD + 0.5, 91), 97.5), 2)
+    def spike_value(threshold: float, low: float, high: float) -> float:
+        return round(min(100, max(threshold + 1, random.uniform(low, high))), 2)
+
+    cpu = spike_value(settings.CPU_THRESHOLD, 82, 99.4)
+    ram = spike_value(settings.RAM_THRESHOLD, 86, 98.9)
+    disk = spike_value(settings.DISK_THRESHOLD, 91, 97.5)
 
     with closing(get_db()) as conn:
         host_row = conn.execute(
@@ -703,15 +744,14 @@ async def simulate_spike() -> Dict[str, Any]:
             ),
         )
         metric_id = cursor.lastrowid
-        # Bypass the cooldown for an explicit demo action so the user always
-        # sees an alert appear when they click the button.
+        # Bypass the cooldown for an explicit demo action.
         new_alerts: List[Dict[str, Any]] = []
         for key, (label, attr, severity) in THRESHOLD_MAP.items():
             value = {"cpu": cpu, "ram": ram, "disk": disk}[key]
             threshold = float(getattr(settings, attr))
             if value <= threshold:
                 continue
-            message = f"{label} usage {value:.1f}% exceeded threshold {threshold:.0f}% (simulated)"
+            message = f"{label} usage {value:.2f}% exceeded threshold {threshold:g}% (simulated)"
             cur = conn.execute(
                 """INSERT INTO alerts (metric_id, hostname, metric, value, threshold, message, severity, created_at)
                    VALUES (?,?,?,?,?,?,?,?)""",

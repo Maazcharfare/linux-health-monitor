@@ -10,12 +10,15 @@ Runs against a throwaway SQLite file so your real metrics.db is untouched.
 
 from __future__ import annotations
 
+import csv
 import importlib
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -45,6 +48,7 @@ def make_client(tmp_path, monkeypatch):
             "CPU_THRESHOLD": "80",
             "RAM_THRESHOLD": "85",
             "DISK_THRESHOLD": "90",
+            "HISTORY_LIMIT_MAX": "1000",
             "TELEGRAM_BOT_TOKEN": "",
             "TELEGRAM_CHAT_ID": "",
         }
@@ -53,13 +57,12 @@ def make_client(tmp_path, monkeypatch):
 
         import backend.app as app_module
         importlib.reload(app_module)     # re-read Settings from patched env
-        client = TestClient(app_module.app)
-        client.__enter__()               # run lifespan -> init_db
-        client.app_module = app_module
+        client = stack.enter_context(TestClient(app_module.app))  # lifespan -> init_db
         client.db_path = db_path
         return client
 
-    yield _factory
+    with ExitStack() as stack:
+        yield _factory
 
 
 @pytest.fixture()
@@ -188,6 +191,30 @@ def test_no_alert_at_exact_threshold(client):
     assert res.json()["alerts_created"] == 0
 
 
+def test_custom_thresholds_control_alerts_and_readout(make_client):
+    client = make_client(CPU_THRESHOLD=40.25, RAM_THRESHOLD=65.5, DISK_THRESHOLD=75)
+    expected = {"cpu": 40.25, "ram": 65.5, "disk": 75}
+    latest = client.get("/api/metrics/latest").json()
+    assert latest["status"] == "empty"
+    assert latest["thresholds"] == expected
+
+    boundary = client.post("/api/metrics", json=spike_payload(cpu=40.25, ram=65.5, disk=75))
+    assert boundary.status_code == 201
+    assert boundary.json()["alerts"] == []
+
+    breach = client.post("/api/metrics", json=spike_payload(cpu=40.26, ram=65.51, disk=75.01))
+    assert breach.status_code == 201
+    assert {a["metric"]: a["threshold"] for a in breach.json()["alerts"]} == expected
+    assert "threshold 40.25%" in breach.json()["alerts"][0]["message"]
+    assert client.get("/api/metrics/latest").json()["thresholds"] == expected
+
+
+@pytest.mark.parametrize("invalid", ["oops", "nan", "inf", "-1", "101"])
+def test_invalid_threshold_falls_back_to_default(make_client, invalid):
+    client = make_client(CPU_THRESHOLD=invalid)
+    assert client.get("/api/metrics/latest").json()["thresholds"]["cpu"] == 80
+
+
 def test_alert_summary_counts_criticals(client):
     client.post("/api/metrics", json=spike_payload())
     summary = client.get("/api/metrics/latest").json()["alert_summary"]
@@ -238,6 +265,71 @@ def test_history_empty_database(client):
     assert body["count"] == 0
 
 
+# ----------------------------------------------------------------- export ---
+EXPORT_COLUMNS = ["id", "timestamp", "cpu", "ram", "disk", "load_1", "hostname"]
+EXPORT_PATH = "/api/metrics/export"
+
+
+def test_csv_export_downloads_recent_samples_in_time_order(client):
+    for index, hostname in [(3, 'worker,"b"'), (1, "old"), (2, "newer")]:
+        timestamp = f"2026-01-01T00:0{index}:00Z"
+        payload = dict(SAMPLE, timestamp=timestamp, hostname=hostname)
+        assert client.post("/api/metrics", json=payload).status_code == 201
+
+    response = client.get(EXPORT_PATH, params={"format": "csv", "limit": 2})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/csv; charset=utf-8"
+    assert response.headers["content-disposition"] == 'attachment; filename="metrics.csv"'
+    reader = csv.DictReader(io.StringIO(response.text))
+    assert reader.fieldnames == EXPORT_COLUMNS
+    assert [(r["hostname"], r["timestamp"], r["cpu"]) for r in reader] == [
+        ("newer", "2026-01-01T00:02:00Z", "12.5"),
+        ('worker,"b"', "2026-01-01T00:03:00Z", "12.5"),
+    ]
+
+
+def test_json_export_respects_configured_cap_and_breaks_timestamp_ties(make_client):
+    client = make_client(HISTORY_LIMIT_MAX=2)
+    hostname = "worker-01"
+    timestamp = "2026-01-01T00:00:00Z"
+    for cpu in (10, 20, 30):
+        payload = dict(spike_payload(cpu=cpu, ram=15, disk=25, host=hostname), timestamp=timestamp)
+        assert client.post("/api/metrics", json=payload).status_code == 201
+
+    response = client.get(EXPORT_PATH, params={"format": "json", "limit": 5000})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["content-disposition"] == 'attachment; filename="metrics.json"'
+    history = client.get("/api/metrics/history", params={"limit": 2}).json()
+    assert [point["cpu"] for point in history["data"]] == [20, 30]
+    assert response.json() == {
+        **history,
+        "data": [dict(point, hostname=hostname) for point in history["data"]],
+    }
+
+
+def test_empty_exports(client):
+    response = client.get(EXPORT_PATH)
+    assert response.status_code == 200
+    assert list(csv.reader(io.StringIO(response.text))) == [EXPORT_COLUMNS]
+
+    response = client.get(EXPORT_PATH, params={"format": "json"})
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "count": 0, "limit": 100, "data": []}
+
+
+def test_csv_treats_formula_like_hostname_as_text(client):
+    hostname = "=1+1"
+    assert client.post("/api/metrics", json=dict(SAMPLE, hostname=hostname)).status_code == 201
+    response = client.get(EXPORT_PATH)
+    assert response.status_code == 200
+    assert next(csv.DictReader(io.StringIO(response.text)))["hostname"] == "'" + hostname
+
+
+def test_export_rejects_unsupported_format(client):
+    assert client.get(EXPORT_PATH, params={"format": "xml"}).status_code == 422
+
+
 # --------------------------------------------------------- simulate spike ---
 def test_simulate_spike_creates_alerts(client):
     res = client.post("/api/simulate-spike")
@@ -245,6 +337,14 @@ def test_simulate_spike_creates_alerts(client):
     body = res.json()
     assert body["simulated"]["cpu"] > 80
     assert body["alerts_created"] >= 1
+
+
+def test_simulated_spike_respects_high_custom_thresholds(make_client):
+    client = make_client(CPU_THRESHOLD=99.99, RAM_THRESHOLD=100, DISK_THRESHOLD=99.9)
+    response = client.post("/api/simulate-spike")
+    assert response.status_code == 201
+    assert {a["metric"] for a in response.json()["alerts"]} == {"cpu", "disk"}
+    assert all(response.json()["simulated"][key] <= 100 for key in ("cpu", "ram", "disk"))
 
 
 def test_simulate_spike_shows_in_dashboard(client):
@@ -267,6 +367,7 @@ def test_dashboard_served(client):
     assert res.status_code == 200
     assert "text/html" in res.headers["content-type"]
     assert "Simulate Load Spike" in res.text
+    assert 'href="/api/metrics/export?format=csv"' in res.text
 
 
 def test_alert_list_endpoint(client):

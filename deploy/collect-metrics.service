@@ -1,0 +1,15 @@
+[Unit]
+Description=Collect and send Linux health metrics
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=monitor
+NoNewPrivileges=true
+StateDirectory=linux-health-monitor
+StateDirectoryMode=0750
+Environment=FALLBACK_FILE=/var/lib/linux-health-monitor/fallback_metrics.json
+EnvironmentFile=-/etc/linux-health-monitor/collector.env
+ExecStart=/opt/linux-health-monitor/collector/collect_metrics.sh
+TimeoutStartSec=45s

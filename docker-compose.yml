@@ -5,8 +5,8 @@
 #   open http://localhost:8000
 #
 # Services
-#   api        FastAPI + dashboard, SQLite persisted in ./data
-#   collector  runs collect_metrics.sh once per minute against the api service
+#   api        FastAPI + dashboard, SQLite persisted in the metrics-data volume
+#   collector  runs collect_metrics.sh roughly once per minute against the api service
 #              (optional profile: docker compose --profile collector up -d)
 # ---------------------------------------------------------------------------
 services:
@@ -18,7 +18,7 @@ services:
     container_name: health-monitor-api
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       # --- storage ---
       DB_PATH: /data/metrics.db
@@ -32,10 +32,11 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       # --- misc ---
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      HISTORY_LIMIT_MAX: ${HISTORY_LIMIT_MAX:-1000}
       TZ: ${TZ:-UTC}
     volumes:
-      # SQLite persistence: the DB file lives on the host, not in the container
-      - ./data:/data
+      # Set METRICS_VOLUME=./data to keep using an existing bind-mounted database.
+      - "${METRICS_VOLUME:-metrics-data}:/data"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
       interval: 30s
@@ -46,12 +47,8 @@ services:
       - health-net
 
   # -------------------------------------------------------------------------
-  # Optional agent container. It polls the host's real /proc inside its own
-  # namespace by DEFAULT, which reflects the container, not the host. To
-  # monitor the host itself, either:
-  #   a) run collector/collect_metrics.sh directly on the host via cron
-  #      (recommended, see README), or
-  #   b) uncomment `pid: host` below and mount the host /proc read-only.
+  # Optional demo collector. The container's view of metrics can differ from
+  # the host's. For host monitoring, run the script on the host via systemd.
   # -------------------------------------------------------------------------
   collector:
     image: linux-health-monitor:latest
@@ -67,9 +64,6 @@ services:
       SERVICE_LIST: "cron ssh docker"
       CPU_SAMPLE_SECONDS: "1"
       TZ: ${TZ:-UTC}
-    # pid: host
-    # volumes:
-    #   - /proc:/host/proc:ro
     entrypoint:
       - /bin/sh
       - -c
@@ -85,4 +79,5 @@ networks:
   health-net:
     driver: bridge
 
-volumes: {}
+volumes:
+  metrics-data:
