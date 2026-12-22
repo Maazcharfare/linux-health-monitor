@@ -1,0 +1,793 @@
+"""
+Linux Health Monitor - FastAPI backend.
+
+Responsibilities
+    * Create/upgrade the SQLite schema on startup (idempotent).
+    * Ingest metric snapshots from the bash collector, validating the payload.
+    * Evaluate configurable thresholds and record alerts.
+    * Push alert notifications to Telegram when credentials are configured.
+    * Serve the single-page dashboard and its JSON time-series API.
+
+Run locally:
+    uvicorn backend.app:app --host 0.0.0.0 --port 8000 --reload
+
+Environment variables (see .env.example):
+    DB_PATH, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+    CPU_THRESHOLD, RAM_THRESHOLD, DISK_THRESHOLD, ALERT_COOLDOWN_SECONDS
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import random
+import sqlite3
+from contextlib import asynccontextmanager, closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field, field_validator
+
+# ---------------------------------------------------------------------------
+# Bootstrap: environment + paths
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent          # .../backend
+PROJECT_ROOT = BASE_DIR.parent                      # .../linux-health-monitor
+FRONTEND_DIR = PROJECT_ROOT / "frontend"
+
+load_dotenv(PROJECT_ROOT / ".env")                  # optional; silent when absent
+
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+)
+log = logging.getLogger("health-monitor")
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a float env var, falling back safely on malformed input."""
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        log.warning("Invalid value for %s=%r; using default %s", name, raw, default)
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    return int(_env_float(name, float(default)))
+
+
+class Settings:
+    """Runtime configuration resolved once at import time."""
+
+    DB_PATH: Path = Path(
+        os.getenv("DB_PATH", str(PROJECT_ROOT / "metrics.db"))
+    ).expanduser()
+
+    CPU_THRESHOLD: float = _env_float("CPU_THRESHOLD", 80.0)
+    RAM_THRESHOLD: float = _env_float("RAM_THRESHOLD", 85.0)
+    DISK_THRESHOLD: float = _env_float("DISK_THRESHOLD", 90.0)
+
+    # Suppress duplicate alerts for the same metric within this window so a
+    # sustained high CPU does not spam one alert per second.
+    ALERT_COOLDOWN_SECONDS: int = _env_int("ALERT_COOLDOWN_SECONDS", 300)
+
+    TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    TELEGRAM_TIMEOUT: float = _env_float("TELEGRAM_TIMEOUT", 5.0)
+
+    HISTORY_LIMIT_MAX: int = _env_int("HISTORY_LIMIT_MAX", 1000)
+
+    @property
+    def telegram_enabled(self) -> bool:
+        return bool(self.TELEGRAM_BOT_TOKEN and self.TELEGRAM_CHAT_ID)
+
+
+settings = Settings()
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: Optional[datetime] = None) -> str:
+    """Serialize to a second-precision UTC ISO string the frontend can parse."""
+    return (dt or utcnow()).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Database helpers
+# ---------------------------------------------------------------------------
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS metrics (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    hostname        TEXT    NOT NULL DEFAULT 'unknown',
+    collected_at    TEXT    NOT NULL,
+    cpu_percent     REAL    NOT NULL DEFAULT 0,
+    cpu_cores       INTEGER NOT NULL DEFAULT 1,
+    ram_percent     REAL    NOT NULL DEFAULT 0,
+    ram_used_mb     INTEGER NOT NULL DEFAULT 0,
+    ram_total_mb    INTEGER NOT NULL DEFAULT 0,
+    disk_percent    REAL    NOT NULL DEFAULT 0,
+    load_1          REAL    NOT NULL DEFAULT 0,
+    load_5          REAL    NOT NULL DEFAULT 0,
+    load_15         REAL    NOT NULL DEFAULT 0,
+    uptime_seconds  INTEGER NOT NULL DEFAULT 0,
+    uptime_human    TEXT    NOT NULL DEFAULT '0m',
+    top_processes   TEXT    NOT NULL DEFAULT '[]',
+    services        TEXT    NOT NULL DEFAULT '{}',
+    created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_metrics_collected_at ON metrics (collected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_metrics_hostname ON metrics (hostname);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    metric_id     INTEGER REFERENCES metrics(id) ON DELETE CASCADE,
+    hostname      TEXT    NOT NULL DEFAULT 'unknown',
+    metric        TEXT    NOT NULL,
+    value         REAL    NOT NULL,
+    threshold     REAL    NOT NULL,
+    message       TEXT    NOT NULL,
+    severity      TEXT    NOT NULL DEFAULT 'warning',
+    acknowledged  INTEGER NOT NULL DEFAULT 0,
+    notified      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_created_at ON alerts (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alerts_metric ON alerts (metric, created_at DESC);
+"""
+
+
+def get_db() -> sqlite3.Connection:
+    """
+    Open a connection with WAL journaling (safe for a writer + readers),
+    a busy timeout so concurrent collectors wait instead of erroring,
+    and row access by column name.
+    """
+    settings.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(settings.DB_PATH), timeout=10.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=10000;")
+    return conn
+
+
+def init_db() -> None:
+    """Create tables/indexes if missing, and migrate older DBs additively."""
+    with closing(get_db()) as conn:
+        conn.executescript(SCHEMA)
+        # Additive migrations: older databases may miss newer alert columns.
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(alerts)")}
+        for column, ddl in (
+            ("acknowledged", "ALTER TABLE alerts ADD COLUMN acknowledged INTEGER NOT NULL DEFAULT 0"),
+            ("notified", "ALTER TABLE alerts ADD COLUMN notified INTEGER NOT NULL DEFAULT 0"),
+            ("severity", "ALTER TABLE alerts ADD COLUMN severity TEXT NOT NULL DEFAULT 'warning'"),
+        ):
+            if column not in existing:
+                log.info("Migrating alerts table: adding column %s", column)
+                conn.execute(ddl)
+
+        metric_cols = {row["name"] for row in conn.execute("PRAGMA table_info(metrics)")}
+        if "cpu_cores" not in metric_cols:
+            log.info("Migrating metrics table: adding column cpu_cores")
+            conn.execute("ALTER TABLE metrics ADD COLUMN cpu_cores INTEGER NOT NULL DEFAULT 1")
+        conn.commit()
+    log.info("SQLite ready at %s", settings.DB_PATH)
+
+
+# ---------------------------------------------------------------------------
+# Pydantic models (validation for incoming payloads)
+# ---------------------------------------------------------------------------
+class CPUBlock(BaseModel):
+    usage_percent: float = Field(default=0, ge=0, le=100)
+    cores: int = Field(default=1, ge=0, le=4096)
+
+
+class MemoryBlock(BaseModel):
+    total_mb: int = Field(default=0, ge=0)
+    used_mb: int = Field(default=0, ge=0)
+    usage_percent: float = Field(default=0, ge=0, le=100)
+
+    @field_validator("used_mb")
+    @classmethod
+    def used_not_above_total(cls, v: int, info) -> int:
+        total = info.data.get("total_mb", 0) or 0
+        # Containers can report used > total during memory pressure/host skew.
+        return min(v, total) if total else v
+
+
+class DiskBlock(BaseModel):
+    mount: str = "/"
+    usage_percent: float = Field(default=0, ge=0, le=100)
+    total_gb: float = Field(default=0, ge=0)
+    used_kb: int = Field(default=0, ge=0)
+    available_kb: int = Field(default=0, ge=0)
+
+
+class UptimeBlock(BaseModel):
+    seconds: int = Field(default=0, ge=0)
+    human: str = "0m"
+
+
+class LoadBlock(BaseModel):
+    one: float = Field(default=0, ge=0)
+    five: float = Field(default=0, ge=0)
+    fifteen: float = Field(default=0, ge=0)
+
+
+class ProcessEntry(BaseModel):
+    pid: int = Field(default=0, ge=0)
+    name: str = "unknown"
+    cpu_percent: float = Field(default=0, ge=0)
+    mem_percent: float = Field(default=0, ge=0)
+
+
+class MetricIn(BaseModel):
+    hostname: str = Field(default="unknown", max_length=255)
+    timestamp: Optional[str] = None
+    cpu: CPUBlock = CPUBlock()
+    memory: MemoryBlock = MemoryBlock()
+    disk: DiskBlock = DiskBlock()
+    uptime: UptimeBlock = UptimeBlock()
+    load_average: LoadBlock = LoadBlock()
+    top_processes: List[ProcessEntry] = Field(default_factory=list)
+    services: Dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("hostname")
+    @classmethod
+    def hostname_not_blank(cls, v: str) -> str:
+        return (v or "unknown").strip()[:255] or "unknown"
+
+
+class AlertOut(BaseModel):
+    id: int
+    metric: str
+    value: float
+    threshold: float
+    message: str
+    severity: str
+    created_at: str
+    hostname: str = "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Alert evaluation
+# ---------------------------------------------------------------------------
+# metric key -> (label, threshold attribute, severity)
+THRESHOLD_MAP = {
+    "cpu": ("CPU", "CPU_THRESHOLD", "critical"),
+    "ram": ("RAM", "RAM_THRESHOLD", "critical"),
+    "disk": ("Disk", "DISK_THRESHOLD", "warning"),
+}
+
+# Identifies which raw field a metric key reads; also reused by unit tests.
+FIELD_MAP = {"cpu": "cpu_percent", "ram": "ram_percent", "disk": "disk_percent"}
+
+
+def _recent_alert_exists(
+    conn: sqlite3.Connection, metric: str, hostname: str, since_iso: str
+) -> bool:
+    """
+    True when the same (metric, host) pair already alerted inside the cooldown
+    window. Scoping by hostname keeps one noisy host from muting alerts for
+    every other host reporting into the same database.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM alerts WHERE metric = ? AND hostname = ? AND created_at >= ? LIMIT 1",
+        (metric, hostname, since_iso),
+    ).fetchone()
+    return row is not None
+
+
+def evaluate_alerts(
+    conn: sqlite3.Connection, metric_id: int, snap: MetricIn, cpu: float, ram: float, disk: float
+) -> List[Dict[str, Any]]:
+    """
+    Compare a snapshot against the configured thresholds and persist one alert
+    row per breached metric (subject to the cooldown window).
+    Returns the list of newly created alerts.
+    """
+    values = {"cpu": cpu, "ram": ram, "disk": disk}
+    cooldown_since = iso(utcnow() - timedelta(seconds=settings.ALERT_COOLDOWN_SECONDS))
+    created: List[Dict[str, Any]] = []
+
+    for key, (label, attr, severity) in THRESHOLD_MAP.items():
+        threshold = float(getattr(settings, attr))
+        value = float(values[key])
+        if value <= threshold:
+            continue
+        if settings.ALERT_COOLDOWN_SECONDS > 0 and _recent_alert_exists(
+            conn, key, snap.hostname, cooldown_since
+        ):
+            log.debug("Alert for %s on %s suppressed by cooldown window", key, snap.hostname)
+            continue
+
+        message = f"{label} usage {value:.1f}% exceeded threshold {threshold:.0f}%"
+        cursor = conn.execute(
+            """INSERT INTO alerts (metric_id, hostname, metric, value, threshold, message, severity, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (metric_id, snap.hostname, key, round(value, 2), threshold, message, severity, iso()),
+        )
+        created.append(
+            {
+                "id": cursor.lastrowid,
+                "metric": key,
+                "value": round(value, 2),
+                "threshold": threshold,
+                "message": message,
+                "severity": severity,
+                "hostname": snap.hostname,
+                "created_at": iso(),
+            }
+        )
+
+    if created:
+        conn.commit()
+    return created
+
+
+async def notify_telegram(alerts: List[Dict[str, Any]], snap: MetricIn) -> None:
+    """
+    Send one consolidated Telegram message per request. Never raises: a failed
+    notification must not fail metric ingestion.
+    """
+    if not alerts or not settings.telegram_enabled:
+        return
+
+    lines = ["🚨 <b>Server health alert</b>", f"<b>Host:</b> {snap.hostname}", ""]
+    for a in alerts:
+        icon = "🔴" if a["severity"] == "critical" else "🟠"
+        lines.append(f"{icon} {a['message']}")
+    lines += ["", f"CPU {snap.cpu.usage_percent:.1f}% · RAM {snap.memory.usage_percent:.1f}% · Disk {snap.disk.usage_percent:.1f}%"]
+    text = "\n".join(lines)
+
+    url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        async with httpx.AsyncClient(timeout=settings.TELEGRAM_TIMEOUT) as client:
+            resp = await client.post(
+                url,
+                json={
+                    "chat_id": settings.TELEGRAM_CHAT_ID,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+            )
+        if resp.status_code == 200 and resp.json().get("ok"):
+            log.info("Telegram alert delivered (%d alert(s))", len(alerts))
+            with closing(get_db()) as conn:
+                conn.executemany(
+                    "UPDATE alerts SET notified = 1 WHERE id = ?",
+                    [(a["id"],) for a in alerts],
+                )
+                conn.commit()
+        else:
+            # Telegram returns useful JSON errors (bad token, chat not found...)
+            log.warning("Telegram rejected alert: HTTP %s %s", resp.status_code, resp.text[:300])
+    except httpx.TimeoutException:
+        log.warning("Telegram notification timed out after %.1fs", settings.TELEGRAM_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001 - notification is best-effort
+        log.warning("Telegram notification failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Row serialisation
+# ---------------------------------------------------------------------------
+def _safe_json(raw: Any, default: Any) -> Any:
+    """Decode a JSON text column defensively (legacy rows may be malformed)."""
+    if raw in (None, "", b""):
+        return default
+    if isinstance(raw, (list, dict)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def row_to_metric(row: sqlite3.Row) -> Dict[str, Any]:
+    """Expand a flat metrics row into the nested shape the dashboard consumes."""
+    return {
+        "id": row["id"],
+        "hostname": row["hostname"],
+        "timestamp": row["collected_at"],
+        "cpu": {"usage_percent": row["cpu_percent"], "cores": row["cpu_cores"]},
+        "memory": {
+            "used_mb": row["ram_used_mb"],
+            "total_mb": row["ram_total_mb"],
+            "usage_percent": row["ram_percent"],
+        },
+        "disk": {"usage_percent": row["disk_percent"]},
+        "uptime": {"seconds": row["uptime_seconds"], "human": row["uptime_human"]},
+        "load_average": {"one": row["load_1"], "five": row["load_5"], "fifteen": row["load_15"]},
+        "top_processes": _safe_json(row["top_processes"], []),
+        "services": _safe_json(row["services"], {}),
+    }
+
+
+def row_to_alert(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "metric": row["metric"],
+        "hostname": row["hostname"],
+        "value": row["value"],
+        "threshold": row["threshold"],
+        "message": row["message"],
+        "severity": row["severity"],
+        "created_at": row["created_at"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# App lifespan
+# ---------------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    if settings.telegram_enabled:
+        log.info("Telegram notifications enabled")
+    else:
+        log.info("Telegram notifications disabled (no token/chat id configured)")
+    log.info(
+        "Thresholds -> CPU %.0f%% | RAM %.0f%% | Disk %.0f%%",
+        settings.CPU_THRESHOLD, settings.RAM_THRESHOLD, settings.DISK_THRESHOLD,
+    )
+    yield
+
+
+app = FastAPI(
+    title="Linux Server Health Monitor",
+    version="1.0.0",
+    description="Collects Linux metrics via a bash agent and exposes an alerting dashboard API.",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],          # dashboard is served same-origin; open for LAN tools
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(sqlite3.Error)
+async def sqlite_error_handler(request: Request, exc: sqlite3.Error):
+    """Turn database failures into a clean 503 instead of a 500 traceback."""
+    log.error("Database error on %s: %s", request.url.path, exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database temporarily unavailable", "error": str(exc)},
+    )
+
+
+# ---------------------------------------------------------------------------
+# API: ingest
+# ---------------------------------------------------------------------------
+@app.post("/api/metrics", status_code=201)
+async def create_metric(payload: MetricIn) -> Dict[str, Any]:
+    """
+    Store one metric snapshot, evaluate thresholds, and notify if breached.
+
+    Missing/invalid blocks are tolerated: Pydantic fills safe defaults so a
+    partially-supported host (e.g. no `ps`) still reports what it can.
+    """
+    cpu = float(payload.cpu.usage_percent)
+    ram = float(payload.memory.usage_percent)
+    disk = float(payload.disk.usage_percent)
+    collected_at = payload.timestamp or iso()
+    # Normalise arbitrary client timestamps into our canonical format.
+    try:
+        parsed = datetime.fromisoformat(collected_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        collected_at = iso(parsed)
+    except (ValueError, AttributeError):
+        collected_at = iso()
+
+    top = [p.model_dump() for p in payload.top_processes][:10]
+    services = {str(k): str(v) for k, v in payload.services.items()} if payload.services else {}
+
+    with closing(get_db()) as conn:
+        cursor = conn.execute(
+            """INSERT INTO metrics (
+                   hostname, collected_at, cpu_percent, cpu_cores, ram_percent, ram_used_mb,
+                   ram_total_mb, disk_percent, load_1, load_5, load_15, uptime_seconds,
+                   uptime_human, top_processes, services, created_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                payload.hostname, collected_at, cpu, int(payload.cpu.cores), ram,
+                int(payload.memory.used_mb), int(payload.memory.total_mb), disk,
+                float(payload.load_average.one), float(payload.load_average.five),
+                float(payload.load_average.fifteen), int(payload.uptime.seconds),
+                str(payload.uptime.human), json.dumps(top), json.dumps(services), iso(),
+            ),
+        )
+        metric_id = cursor.lastrowid
+        new_alerts = evaluate_alerts(conn, metric_id, payload, cpu, ram, disk)
+        conn.commit()
+
+    if new_alerts:
+        log.warning(
+            "Threshold breach on %s: %s",
+            payload.hostname, ", ".join(a["message"] for a in new_alerts),
+        )
+        await notify_telegram(new_alerts, payload)
+
+    return {
+        "status": "ok",
+        "id": metric_id,
+        "alerts_created": len(new_alerts),
+        "alerts": new_alerts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# API: read
+# ---------------------------------------------------------------------------
+@app.get("/api/metrics/latest")
+async def latest_metric() -> Dict[str, Any]:
+    """Most recent snapshot + active alerts (last 24h, newest first)."""
+    with closing(get_db()) as conn:
+        row = conn.execute(
+            "SELECT * FROM metrics ORDER BY collected_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+        since = iso(utcnow() - timedelta(hours=24))
+        alert_rows = conn.execute(
+            "SELECT * FROM alerts WHERE created_at >= ? ORDER BY created_at DESC LIMIT 20",
+            (since,),
+        ).fetchall()
+        counts = conn.execute(
+            """SELECT COUNT(*) AS total,
+                      COALESCE(SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END), 0) AS critical
+               FROM alerts WHERE created_at >= ?""",
+            (since,),
+        ).fetchone()
+
+    alerts = [row_to_alert(r) for r in alert_rows]
+    if row is None:
+        # First boot / empty DB: a well-defined shape beats a 404 for the UI.
+        return {
+            "status": "empty",
+            "message": "No metrics collected yet. Start the collector or press 'Simulate Load Spike'.",
+            "metric": None,
+            "alerts": [],
+            "alert_summary": {"total": 0, "critical": 0},
+            "thresholds": {
+                "cpu": settings.CPU_THRESHOLD,
+                "ram": settings.RAM_THRESHOLD,
+                "disk": settings.DISK_THRESHOLD,
+            },
+        }
+
+    return {
+        "status": "ok",
+        "metric": row_to_metric(row),
+        "alerts": alerts,
+        "alert_summary": {"total": counts["total"], "critical": counts["critical"]},
+        "thresholds": {
+            "cpu": settings.CPU_THRESHOLD,
+            "ram": settings.RAM_THRESHOLD,
+            "disk": settings.DISK_THRESHOLD,
+        },
+    }
+
+
+@app.get("/api/metrics/history")
+async def metrics_history(limit: int = 30) -> Dict[str, Any]:
+    """
+    Ascending time-series for charting (oldest -> newest).
+    `limit` is clamped to [1, HISTORY_LIMIT_MAX] to keep payloads bounded.
+    """
+    limit = max(1, min(int(limit), settings.HISTORY_LIMIT_MAX))
+    with closing(get_db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM metrics ORDER BY collected_at DESC, id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    series = list(reversed(rows))       # chronological for Chart.js
+    points = [
+        {
+            "id": r["id"],
+            "timestamp": r["collected_at"],
+            "cpu": r["cpu_percent"],
+            "ram": r["ram_percent"],
+            "disk": r["disk_percent"],
+            "load_1": r["load_1"],
+        }
+        for r in series
+    ]
+    return {"status": "ok", "count": len(points), "limit": limit, "data": points}
+
+
+@app.get("/api/alerts")
+async def list_alerts(limit: int = 50, hours: int = 24) -> Dict[str, Any]:
+    """Alert log query used by the dashboard's alerts panel."""
+    limit = max(1, min(int(limit), 500))
+    hours = max(1, min(int(hours), 24 * 30))
+    since = iso(utcnow() - timedelta(hours=hours))
+    with closing(get_db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM alerts WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
+            (since, limit),
+        ).fetchall()
+    return {"status": "ok", "count": len(rows), "data": [row_to_alert(r) for r in rows]}
+
+
+# ---------------------------------------------------------------------------
+# API: helpers for demos/testing
+# ---------------------------------------------------------------------------
+def _spike_processes() -> List[Dict[str, Any]]:
+    """Plausible offenders so the dashboard table looks realistic during a demo."""
+    return [
+        {"pid": 2317, "name": "ffmpeg", "cpu_percent": 68.4, "mem_percent": 12.6},
+        {"pid": 4412, "name": "node", "cpu_percent": 41.2, "mem_percent": 22.8},
+        {"pid": 1908, "name": "mysqld", "cpu_percent": 27.9, "mem_percent": 34.1},
+        {"pid": 5520, "name": "python3", "cpu_percent": 18.3, "mem_percent": 9.4},
+        {"pid": 6121, "name": "jetty", "cpu_percent": 11.7, "mem_percent": 15.2},
+    ]
+
+
+@app.post("/api/simulate-spike", status_code=201)
+async def simulate_spike() -> Dict[str, Any]:
+    """
+    Inject a synthetic high-CPU/high-RAM/high-disk snapshot so alerting can be
+    verified end-to-end without stressing the host. Values are random but
+    always above every configured threshold.
+    """
+    cpu = round(random.uniform(max(settings.CPU_THRESHOLD + 1, 82), 99.4), 2)
+    ram = round(random.uniform(max(settings.RAM_THRESHOLD + 1, 86), 98.9), 2)
+    disk = round(random.uniform(max(settings.DISK_THRESHOLD + 0.5, 91), 97.5), 2)
+
+    with closing(get_db()) as conn:
+        host_row = conn.execute(
+            "SELECT hostname, ram_total_mb, uptime_seconds FROM metrics ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        hostname = (host_row["hostname"] if host_row else "simulated-host") + "-spike"
+        total_mb = int(host_row["ram_total_mb"]) if host_row and host_row["ram_total_mb"] else 16384
+        uptime = int(host_row["uptime_seconds"]) if host_row else 86400 * 3
+
+        snap = MetricIn(
+            hostname=hostname,
+            timestamp=iso(),
+            cpu=CPUBlock(usage_percent=cpu, cores=os.cpu_count() or 1),
+            memory=MemoryBlock(
+                total_mb=total_mb,
+                used_mb=int(total_mb * ram / 100),
+                usage_percent=ram,
+            ),
+            disk=DiskBlock(mount="/", usage_percent=disk, total_gb=120.0),
+            uptime=UptimeBlock(seconds=uptime, human="3d 0h 0m"),
+            load_average=LoadBlock(
+                one=round(cpu / 100 * (os.cpu_count() or 2) * 1.4, 2),
+                five=round(cpu / 100 * (os.cpu_count() or 2) * 1.1, 2),
+                fifteen=round(cpu / 100 * (os.cpu_count() or 2) * 0.8, 2),
+            ),
+            top_processes=[ProcessEntry(**p) for p in _spike_processes()],
+            services={
+                "cron": "active",
+                "ssh": "active",
+                "docker": random.choice(["active", "inactive"]),
+            },
+        )
+
+        cursor = conn.execute(
+            """INSERT INTO metrics (
+                   hostname, collected_at, cpu_percent, cpu_cores, ram_percent, ram_used_mb,
+                   ram_total_mb, disk_percent, load_1, load_5, load_15, uptime_seconds,
+                   uptime_human, top_processes, services, created_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                snap.hostname, snap.timestamp, cpu, int(snap.cpu.cores), ram,
+                snap.memory.used_mb, total_mb, disk,
+                snap.load_average.one, snap.load_average.five, snap.load_average.fifteen,
+                uptime, snap.uptime.human,
+                json.dumps([p.model_dump() for p in snap.top_processes]),
+                json.dumps(snap.services), iso(),
+            ),
+        )
+        metric_id = cursor.lastrowid
+        # Bypass the cooldown for an explicit demo action so the user always
+        # sees an alert appear when they click the button.
+        new_alerts: List[Dict[str, Any]] = []
+        for key, (label, attr, severity) in THRESHOLD_MAP.items():
+            value = {"cpu": cpu, "ram": ram, "disk": disk}[key]
+            threshold = float(getattr(settings, attr))
+            if value <= threshold:
+                continue
+            message = f"{label} usage {value:.1f}% exceeded threshold {threshold:.0f}% (simulated)"
+            cur = conn.execute(
+                """INSERT INTO alerts (metric_id, hostname, metric, value, threshold, message, severity, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (metric_id, snap.hostname, key, round(value, 2), threshold, message, severity, iso()),
+            )
+            new_alerts.append(
+                {
+                    "id": cur.lastrowid, "metric": key, "value": round(value, 2),
+                    "threshold": threshold, "message": message, "severity": severity,
+                    "hostname": snap.hostname, "created_at": iso(),
+                }
+            )
+        conn.commit()
+
+    log.warning("Simulated spike injected: CPU %.1f%% RAM %.1f%% Disk %.1f%%", cpu, ram, disk)
+    await notify_telegram(new_alerts, snap)
+
+    return {
+        "status": "ok",
+        "id": metric_id,
+        "simulated": {"cpu": cpu, "ram": ram, "disk": disk, "hostname": snap.hostname},
+        "alerts_created": len(new_alerts),
+        "alerts": new_alerts,
+    }
+
+
+@app.get("/api/health")
+async def health() -> Dict[str, Any]:
+    """Liveness/readiness probe used by Docker healthchecks and cron monitors."""
+    try:
+        with closing(get_db()) as conn:
+            total = conn.execute("SELECT COUNT(*) AS c FROM metrics").fetchone()["c"]
+            alerts = conn.execute("SELECT COUNT(*) AS c FROM alerts").fetchone()["c"]
+        return {
+            "status": "ok",
+            "database": str(settings.DB_PATH),
+            "metrics_stored": total,
+            "alerts_stored": alerts,
+            "telegram_enabled": settings.telegram_enabled,
+            "time": iso(),
+        }
+    except sqlite3.Error as exc:
+        return JSONResponse(status_code=503, content={"status": "error", "detail": str(exc)})
+
+
+# ---------------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------------
+@app.get("/", include_in_schema=False)
+async def dashboard():
+    """Serve the single-page UI, or a helpful message if it is missing."""
+    index = FRONTEND_DIR / "index.html"
+    if index.is_file():
+        return FileResponse(index, media_type="text/html")
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "frontend/index.html not found",
+            "expected_path": str(index),
+            "hint": "Keep the frontend/ directory next to backend/ in the project root.",
+        },
+    )
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    """Avoid noisy 404s in the browser console."""
+    return JSONResponse(status_code=204, content=None)
+
+
+if __name__ == "__main__":  # pragma: no cover - convenience entrypoint
+    import uvicorn
+
+    uvicorn.run(
+        "backend.app:app",
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8000")),
+        reload=os.getenv("RELOAD", "0") == "1",
+    )

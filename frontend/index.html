@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Server Health · Linux Monitor</title>
+<meta name="description" content="Real-time Linux server health monitoring dashboard" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%96%A5%EF%B8%8F%3C/text%3E%3C/svg%3E" />
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script>
+  // Tailwind CDN config — custom palette + fonts used throughout the page.
+  tailwind.config = {
+    darkMode: 'class',
+    theme: {
+      extend: {
+        colors: {
+          void:  '#080b12',
+          panel: '#0e1420',
+          edge:  '#1c2637',
+          ink:   '#e6edf7',
+          muted: '#7d8da6',
+          ok:    '#22c55e',
+          warn:  '#f59e0b',
+          crit:  '#ef4444',
+          accent:'#38bdf8',
+        },
+        fontFamily: {
+          mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Consolas', 'monospace'],
+          sans: ['Inter', 'ui-sans-serif', 'system-ui', '-apple-system', 'Segoe UI', 'sans-serif'],
+        },
+      },
+    },
+  };
+</script>
+<style>
+  html { color-scheme: dark; }
+  body {
+    background:
+      radial-gradient(1200px 600px at 12% -8%, rgba(56,189,248,.10), transparent 60%),
+      radial-gradient(900px 500px at 92% 0%, rgba(34,197,94,.07), transparent 55%),
+      #080b12;
+    -webkit-font-smoothing: antialiased;
+  }
+  .card {
+    background: linear-gradient(180deg, rgba(20,28,42,.92), rgba(12,18,28,.92));
+    border: 1px solid #1c2637;
+    border-radius: 16px;
+    box-shadow: 0 10px 30px -18px rgba(0,0,0,.9), inset 0 1px 0 rgba(255,255,255,.03);
+  }
+  .card:hover { border-color: #26344a; }
+  /* Animated live dot */
+  .pulse-dot { position: relative; display: inline-flex; }
+  .pulse-dot::after {
+    content: ''; position: absolute; inset: 0; border-radius: 9999px;
+    background: currentColor; opacity: .55; animation: pulseRing 1.8s ease-out infinite;
+  }
+  @keyframes pulseRing {
+    0%   { transform: scale(1);   opacity: .5; }
+    70%  { transform: scale(2.6); opacity: 0; }
+    100% { transform: scale(2.6); opacity: 0; }
+  }
+  .skeleton { position: relative; overflow: hidden; background: #131b29; }
+  .skeleton::after {
+    content: ''; position: absolute; inset: 0; transform: translateX(-100%);
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,.06), transparent);
+    animation: shimmer 1.4s infinite;
+  }
+  @keyframes shimmer { 100% { transform: translateX(100%); } }
+  .gauge-bar { transition: width .6s cubic-bezier(.22,.61,.36,1), background-color .4s; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: #0b1119; }
+  ::-webkit-scrollbar-thumb { background: #243146; border-radius: 6px; }
+  ::-webkit-scrollbar-thumb:hover { background: #33445e; }
+  .row-hover:hover { background: rgba(56,189,248,.05); }
+  .flash { animation: flashBg 900ms ease-out; }
+  @keyframes flashBg { 0% { background-color: rgba(56,189,248,.20); } 100% { background-color: transparent; } }
+  @media (prefers-reduced-motion: reduce) {
+    .pulse-dot::after, .skeleton::after { animation: none; }
+  }
+</style>
+</head>
+<body class="min-h-screen font-sans text-ink antialiased">
+
+<!-- ══════════════════════════ HEADER ══════════════════════════ -->
+<header class="sticky top-0 z-30 border-b border-edge/80 bg-void/85 backdrop-blur-md">
+  <div class="mx-auto flex max-w-[1500px] flex-wrap items-center gap-3 px-4 py-3 sm:px-6">
+    <div class="flex items-center gap-3">
+      <div class="grid h-10 w-10 place-items-center rounded-xl bg-accent/10 ring-1 ring-accent/30">
+        <svg class="h-5 w-5 text-accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/>
+          <path d="M7 7.5h.01M7 16.5h.01"/>
+        </svg>
+      </div>
+      <div class="leading-tight">
+        <h1 class="text-[15px] font-semibold tracking-tight">Linux Server Health</h1>
+        <p class="font-mono text-[11px] text-muted" id="hostLabel">connecting…</p>
+      </div>
+    </div>
+
+    <div class="ml-auto flex flex-wrap items-center gap-2">
+      <!-- connection state -->
+      <span id="connBadge" class="inline-flex items-center gap-2 rounded-full border border-edge bg-panel px-3 py-1.5 font-mono text-[11px] text-muted">
+        <span class="relative flex h-2 w-2">
+          <span class="pulse-dot h-2 w-2 rounded-full bg-muted text-muted"></span>
+        </span>
+        <span id="connText">waiting</span>
+      </span>
+
+      <!-- auto refresh toggle -->
+      <button id="autoBtn" type="button" aria-pressed="true"
+        class="inline-flex items-center gap-2 rounded-full border border-edge bg-panel px-3 py-1.5 text-[12px] font-medium text-ink transition hover:border-accent/50 hover:text-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+        <span id="autoDot" class="h-2 w-2 rounded-full bg-ok"></span>
+        <span id="autoLabel">Auto-refresh 5s</span>
+      </button>
+
+      <!-- simulate spike -->
+      <button id="spikeBtn" type="button"
+        class="inline-flex items-center gap-2 rounded-full bg-crit/90 px-4 py-1.5 text-[12px] font-semibold text-white shadow-lg shadow-crit/20 transition hover:bg-crit active:scale-[.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-crit/60 disabled:opacity-50">
+        <svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/>
+        </svg>
+        <span>Simulate Load Spike</span>
+      </button>
+
+      <!-- manual refresh -->
+      <button id="refreshBtn" type="button" title="Refresh now" aria-label="Refresh now"
+        class="grid h-8 w-8 place-items-center rounded-full border border-edge bg-panel text-muted transition hover:border-accent/50 hover:text-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+        <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<!-- ══════════════════════════ TOAST ══════════════════════════ -->
+<div id="toastWrap" class="pointer-events-none flex flex-col gap-2 px-4 pt-3 empty:hidden sm:fixed sm:bottom-5 sm:right-5 sm:z-50 sm:w-[min(92vw,380px)] sm:p-0"></div>
+
+<main class="mx-auto max-w-[1500px] px-4 py-5 sm:px-6">
+
+  <!-- ══════════ STATUS CARDS ══════════ -->
+  <section aria-label="Live system status" class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+
+    <!-- CPU -->
+    <article class="card p-4">
+      <div class="flex items-start justify-between">
+        <div>
+          <p class="text-[11px] font-medium uppercase tracking-[.14em] text-muted">CPU</p>
+          <p class="mt-1 font-mono text-3xl font-semibold tabular-nums" id="cpuValue">—<span class="ml-0.5 text-base text-muted">%</span></p>
+        </div>
+        <span class="grid h-9 w-9 place-items-center rounded-lg bg-accent/10 text-accent">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>
+        </span>
+      </div>
+      <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-edge">
+        <div id="cpuBar" class="gauge-bar h-full w-0 rounded-full bg-ok"></div>
+      </div>
+      <p class="mt-2 font-mono text-[11px] text-muted" id="cpuSub">threshold 80%</p>
+    </article>
+
+    <!-- RAM -->
+    <article class="card p-4">
+      <div class="flex items-start justify-between">
+        <div>
+          <p class="text-[11px] font-medium uppercase tracking-[.14em] text-muted">RAM</p>
+          <p class="mt-1 font-mono text-3xl font-semibold tabular-nums" id="ramValue">—<span class="ml-0.5 text-base text-muted">%</span></p>
+        </div>
+        <span class="grid h-9 w-9 place-items-center rounded-lg bg-accent/10 text-accent">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 17v3M12 17v3M17 17v3M7 4v3M12 4v3M17 4v3"/></svg>
+        </span>
+      </div>
+      <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-edge">
+        <div id="ramBar" class="gauge-bar h-full w-0 rounded-full bg-ok"></div>
+      </div>
+      <p class="mt-2 font-mono text-[11px] text-muted" id="ramSub">— / — MB</p>
+    </article>
+
+    <!-- DISK -->
+    <article class="card p-4">
+      <div class="flex items-start justify-between">
+        <div>
+          <p class="text-[11px] font-medium uppercase tracking-[.14em] text-muted">Disk /</p>
+          <p class="mt-1 font-mono text-3xl font-semibold tabular-nums" id="diskValue">—<span class="ml-0.5 text-base text-muted">%</span></p>
+        </div>
+        <span class="grid h-9 w-9 place-items-center rounded-lg bg-accent/10 text-accent">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/><path d="M4 11.5v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
+        </span>
+      </div>
+      <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-edge">
+        <div id="diskBar" class="gauge-bar h-full w-0 rounded-full bg-ok"></div>
+      </div>
+      <p class="mt-2 font-mono text-[11px] text-muted" id="diskSub">threshold 90%</p>
+    </article>
+
+    <!-- UPTIME -->
+    <article class="card p-4">
+      <div class="flex items-start justify-between">
+        <div>
+          <p class="text-[11px] font-medium uppercase tracking-[.14em] text-muted">Uptime</p>
+          <p class="mt-1 font-mono text-3xl font-semibold tabular-nums" id="uptimeValue">—</p>
+        </div>
+        <span class="grid h-9 w-9 place-items-center rounded-lg bg-ok/10 text-ok">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        </span>
+      </div>
+      <div class="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-edge">
+        <div class="h-full w-full rounded-full bg-ok/25"></div>
+      </div>
+      <p class="mt-2 font-mono text-[11px] text-muted" id="uptimeSub">since boot</p>
+    </article>
+
+    <!-- LOAD -->
+    <article class="card p-4">
+      <div class="flex items-start justify-between">
+        <div>
+          <p class="text-[11px] font-medium uppercase tracking-[.14em] text-muted">Load Avg</p>
+          <p class="mt-1 font-mono text-3xl font-semibold tabular-nums" id="loadValue">—</p>
+        </div>
+        <span class="grid h-9 w-9 place-items-center rounded-lg bg-warn/10 text-warn">
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17l5-6 4 3 4-7 5 6"/></svg>
+        </span>
+      </div>
+      <div class="mt-3 flex items-end gap-2">
+        <div class="flex-1">
+          <div class="flex justify-between font-mono text-[10px] text-muted"><span>1m</span><span>5m</span><span>15m</span></div>
+          <div class="mt-1 flex gap-1">
+            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-edge"><div id="loadBar1" class="gauge-bar h-full w-0 rounded-full bg-accent"></div></div>
+            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-edge"><div id="loadBar5" class="gauge-bar h-full w-0 rounded-full bg-accent/70"></div></div>
+            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-edge"><div id="loadBar15" class="gauge-bar h-full w-0 rounded-full bg-accent/45"></div></div>
+          </div>
+        </div>
+      </div>
+      <p class="mt-2 font-mono text-[11px] text-muted" id="loadSub">— / — / —</p>
+    </article>
+  </section>
+
+  <!-- ══════════ CHARTS ══════════ -->
+  <section class="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
+    <article class="card p-4 lg:col-span-2">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">Resource Trends</h2>
+          <p class="font-mono text-[11px] text-muted">CPU &amp; RAM over the last <span id="chartWindow">30</span> samples</p>
+        </div>
+        <div class="flex items-center gap-3 font-mono text-[11px] text-muted">
+          <span class="inline-flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-accent"></span>CPU</span>
+          <span class="inline-flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-ok"></span>RAM</span>
+          <span class="inline-flex items-center gap-1.5"><span class="h-2 w-2 rounded-full bg-warn/80"></span>Disk</span>
+        </div>
+      </div>
+      <div class="relative h-[300px] w-full">
+        <canvas id="trendChart" aria-label="CPU, RAM and disk usage trend chart" role="img"></canvas>
+      </div>
+    </article>
+
+    <!-- ALERTS -->
+    <article class="card flex flex-col p-4">
+      <div class="mb-3 flex items-center justify-between">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">Recent Alerts</h2>
+          <p class="font-mono text-[11px] text-muted">last 24 hours</p>
+        </div>
+        <span id="alertCount" class="rounded-full border border-crit/30 bg-crit/10 px-2 py-0.5 font-mono text-[11px] text-crit">0</span>
+      </div>
+      <div id="alertsList" class="max-h-[300px] space-y-2 overflow-y-auto pr-1">
+        <p class="rounded-lg border border-edge/70 bg-panel/60 px-3 py-6 text-center font-mono text-[11px] text-muted">No alerts recorded</p>
+      </div>
+    </article>
+  </section>
+
+  <!-- ══════════ PROCESSES + SERVICES ══════════ -->
+  <section class="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
+    <article class="card p-4 lg:col-span-2">
+      <div class="mb-3 flex items-center justify-between">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">Top 5 CPU Processes</h2>
+          <p class="font-mono text-[11px] text-muted" id="procUpdated">awaiting first snapshot</p>
+        </div>
+        <span class="rounded-full border border-edge bg-panel px-2 py-0.5 font-mono text-[11px] text-muted">ps -eo</span>
+      </div>
+      <!-- Desktop: tabular view. Hidden below `sm` where columns would clip. -->
+      <div class="hidden overflow-x-auto sm:block">
+        <table class="w-full border-collapse text-left">
+          <thead>
+            <tr class="border-b border-edge font-mono text-[10px] uppercase tracking-[.12em] text-muted">
+              <th class="py-2 pr-3 font-medium">PID</th>
+              <th class="py-2 pr-3 font-medium">Process</th>
+              <th class="py-2 pr-3 text-right font-medium">CPU %</th>
+              <th class="py-2 pl-3 text-right font-medium">MEM %</th>
+            </tr>
+          </thead>
+          <tbody id="procBody" class="font-mono text-[12px]">
+            <tr><td colspan="4" class="py-6 text-center text-[11px] text-muted">No process data yet</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Mobile: stacked rows so CPU/MEM stay visible without horizontal scroll. -->
+      <div id="procList" class="space-y-1.5 sm:hidden">
+        <p class="rounded-lg border border-edge/70 bg-panel/60 px-3 py-6 text-center font-mono text-[11px] text-muted">No process data yet</p>
+      </div>
+    </article>
+
+    <article class="card p-4">
+      <div class="mb-3 flex items-center justify-between">
+        <div>
+          <h2 class="text-sm font-semibold tracking-tight">Service Health</h2>
+          <p class="font-mono text-[11px] text-muted">systemd / init probe</p>
+        </div>
+      </div>
+      <div id="servicesList" class="space-y-2">
+        <p class="rounded-lg border border-edge/70 bg-panel/60 px-3 py-6 text-center font-mono text-[11px] text-muted">No service data yet</p>
+      </div>
+      <div class="mt-4 rounded-lg border border-edge/70 bg-panel/50 p-3">
+        <p class="font-mono text-[10px] uppercase tracking-[.12em] text-muted">Host</p>
+        <p class="mt-1 truncate font-mono text-[12px] text-ink" id="hostDetail">—</p>
+        <p class="mt-2 font-mono text-[10px] uppercase tracking-[.12em] text-muted">Last snapshot</p>
+        <p class="mt-1 font-mono text-[12px] text-ink" id="lastSnapshot">—</p>
+      </div>
+    </article>
+  </section>
+
+  <footer class="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-edge/70 pt-4 pb-2 font-mono text-[11px] text-muted">
+    <span>linux-health-monitor · FastAPI + SQLite · <span id="thresholdLabel">thresholds loading</span></span>
+    <span id="footerClock">—</span>
+  </footer>
+</main>
+
+<script>
+/* ==========================================================================
+   Dashboard controller
+   - Polls `/api/metrics/latest` + `/api/metrics/history` every 5s.
+   - Renders cards, charts, tables, alerts with colour-coded thresholds.
+   - All network failures degrade gracefully (status badge + toast, no crashes).
+   ========================================================================== */
+(() => {
+  'use strict';
+
+  const POLL_MS = 5000;
+  const HISTORY_LIMIT = 30;
+
+  const state = {
+    autoRefresh: true,
+    timer: null,
+    thresholds: { cpu: 80, ram: 85, disk: 90 },
+    chart: null,
+    lastAlertId: null,
+    busy: false,
+  };
+
+  /* ------------------------------ helpers ------------------------------ */
+  const $ = (id) => document.getElementById(id);
+
+  const fmt = (n, digits = 1) =>
+    (typeof n === 'number' && isFinite(n)) ? n.toFixed(digits) : '—';
+
+  const clamp = (n, lo = 0, hi = 100) => Math.min(hi, Math.max(lo, n));
+
+  /** Colour for a percentage against its threshold. */
+  const levelColor = (value, threshold) => {
+    if (value >= threshold) return 'crit';
+    if (value >= threshold * 0.85) return 'warn';
+    return 'ok';
+  };
+
+  const COLOR = { ok: '#22c55e', warn: '#f59e0b', crit: '#ef4444', accent: '#38bdf8' };
+
+  const hexFor = (level) => COLOR[level] || COLOR.accent;
+
+  /** Paint a gauge bar element and its parent card accent. */
+  const paintBar = (el, pct, level) => {
+    if (!el) return;
+    el.style.width = `${clamp(pct)}%`;
+    el.style.backgroundColor = hexFor(level);
+  };
+
+  const setText = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+
+  const timeAgo = (isoString) => {
+    const t = Date.parse(isoString);
+    if (isNaN(t)) return '—';
+    const secs = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (secs < 60) return `${secs}s ago`;
+    if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+    if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
+    return `${Math.floor(secs / 86400)}d ago`;
+  };
+
+  const clockTime = (isoString) => {
+    const t = Date.parse(isoString);
+    return isNaN(t) ? '—' : new Date(t).toLocaleTimeString([], { hour12: false });
+  };
+
+  /* ------------------------------ toasts ------------------------------- */
+  function toast(message, kind = 'info', ttl = 4200) {
+    const wrap = $('toastWrap');
+    if (!wrap) return;
+    const palette = {
+      info:    ['border-accent/40', 'bg-accent/10', 'text-accent'],
+      success: ['border-ok/40',     'bg-ok/10',     'text-ok'],
+      error:   ['border-crit/40',   'bg-crit/10',   'text-crit'],
+      warn:    ['border-warn/40',   'bg-warn/10',   'text-warn'],
+    }[kind] || ['border-edge', 'bg-panel', 'text-ink'];
+
+    const node = document.createElement('div');
+    node.className = `pointer-events-auto flex items-start gap-2 rounded-xl border ${palette[0]} ${palette[1]} px-3 py-2.5 text-[12px] ${palette[2]} shadow-xl backdrop-blur`;
+    node.setAttribute('role', 'status');
+    const span = document.createElement('span');
+    span.className = 'flex-1 leading-snug';
+    span.textContent = String(message);
+    node.appendChild(span);
+    wrap.appendChild(node);
+    setTimeout(() => {
+      node.style.transition = 'opacity .3s, transform .3s';
+      node.style.opacity = '0';
+      node.style.transform = 'translateY(6px)';
+      setTimeout(() => node.remove(), 320);
+    }, ttl);
+  }
+
+  /* --------------------------- chart setup ---------------------------- */
+  function initChart() {
+    if (!window.Chart) {
+      console.warn('Chart.js unavailable (CDN blocked?) — charts disabled');
+      return null;
+    }
+    Chart.defaults.color = '#7d8da6';
+    Chart.defaults.font.family = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+    Chart.defaults.font.size = 10;
+
+    const ctx = $('trendChart');
+    if (!ctx) return null;
+
+    const makeGradient = (context, color) => {
+      const { ctx: c, chartArea } = context.chart;
+      if (!chartArea) return 'rgba(56,189,248,.15)';
+      const g = c.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+      g.addColorStop(0, color + '55');
+      g.addColorStop(1, color + '00');
+      return g;
+    };
+
+    const mobile = window.matchMedia('(max-width: 639px)');
+    const tickLimit = () => mobile.matches ? 5 : 8;
+
+    return new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: [],
+        datasets: [
+          {
+            label: 'CPU %', data: [], borderColor: COLOR.accent, borderWidth: 2,
+            tension: 0.35, pointRadius: 0, pointHoverRadius: 4, pointHoverBackgroundColor: COLOR.accent,
+            fill: true, backgroundColor: (c) => makeGradient(c, COLOR.accent),
+          },
+          {
+            label: 'RAM %', data: [], borderColor: COLOR.ok, borderWidth: 2,
+            tension: 0.35, pointRadius: 0, pointHoverRadius: 4, pointHoverBackgroundColor: COLOR.ok,
+            fill: true, backgroundColor: (c) => makeGradient(c, COLOR.ok),
+          },
+          {
+            label: 'Disk %', data: [], borderColor: '#f59e0b', borderWidth: 1.5,
+            borderDash: [5, 4], tension: 0.25, pointRadius: 0, fill: false,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        onResize(chart) {
+          chart.options.scales.x.ticks.maxTicksLimit = tickLimit();
+        },
+        animation: { duration: 380 },
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: 'rgba(10,15,24,.96)',
+            borderColor: '#1c2637',
+            borderWidth: 1,
+            titleColor: '#e6edf7',
+            bodyColor: '#c7d3e3',
+            padding: 10,
+            displayColors: true,
+            callbacks: {
+              label: (item) => ` ${item.dataset.label.padEnd(7)} ${Number(item.parsed.y).toFixed(1)}%`,
+            },
+          },
+        },
+        scales: {
+          x: {
+            grid: { color: 'rgba(28,38,55,.55)', drawTicks: false },
+            border: { display: false },
+            ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: tickLimit() },
+          },
+          y: {
+            min: 0,
+            max: 100,
+            grid: { color: 'rgba(28,38,55,.55)', drawTicks: false },
+            border: { display: false },
+            ticks: { stepSize: 25, callback: (v) => `${v}%` },
+          },
+        },
+      },
+    });
+  }
+
+  /* --------------------------- render: cards -------------------------- */
+  function renderCards(metric) {
+    const th = state.thresholds;
+
+    // CPU
+    const cpu = metric.cpu?.usage_percent ?? 0;
+    setText('cpuValue', fmt(cpu, 1));
+    $('cpuValue').insertAdjacentHTML('beforeend', '<span class="ml-0.5 text-base text-muted">%</span>');
+    paintBar($('cpuBar'), cpu, levelColor(cpu, th.cpu));
+    setText('cpuSub', `threshold ${th.cpu}% · ${metric.cpu?.cores ?? '?'} cores`);
+
+    // RAM
+    const ram = metric.memory?.usage_percent ?? 0;
+    setText('ramValue', fmt(ram, 1));
+    $('ramValue').insertAdjacentHTML('beforeend', '<span class="ml-0.5 text-base text-muted">%</span>');
+    paintBar($('ramBar'), ram, levelColor(ram, th.ram));
+    setText('ramSub', `${metric.memory?.used_mb ?? 0} / ${metric.memory?.total_mb ?? 0} MB`);
+
+    // Disk
+    const disk = metric.disk?.usage_percent ?? 0;
+    setText('diskValue', fmt(disk, 0));
+    $('diskValue').insertAdjacentHTML('beforeend', '<span class="ml-0.5 text-base text-muted">%</span>');
+    paintBar($('diskBar'), disk, levelColor(disk, th.disk));
+    setText('diskSub', `threshold ${th.disk}%`);
+
+    // Uptime
+    setText('uptimeValue', metric.uptime?.human ?? '—');
+    setText('uptimeSub', `${(metric.uptime?.seconds ?? 0).toLocaleString()}s since boot`);
+
+    // Load average — normalise against CPU cores for the mini bars
+    const la = metric.load_average ?? { one: 0, five: 0, fifteen: 0 };
+    setText('loadValue', fmt(la.one, 2));
+    setText('loadSub', `${fmt(la.one, 2)} / ${fmt(la.five, 2)} / ${fmt(la.fifteen, 2)}`);
+    const cores = Math.max(1, metric.cpu?.cores ?? 1);
+    paintBar($('loadBar1'), (la.one / cores) * 100, la.one / cores > 1 ? 'crit' : la.one / cores > 0.7 ? 'warn' : 'ok');
+    paintBar($('loadBar5'), (la.five / cores) * 100, la.five / cores > 1 ? 'crit' : la.five / cores > 0.7 ? 'warn' : 'ok');
+    paintBar($('loadBar15'), (la.fifteen / cores) * 100, la.fifteen / cores > 1 ? 'crit' : la.fifteen / cores > 0.7 ? 'warn' : 'ok');
+
+    // Meta
+    setText('hostDetail', metric.hostname ?? '—');
+    setText('hostLabel', metric.hostname ?? 'connecting…');
+    setText('lastSnapshot', `${clockTime(metric.timestamp)} · ${timeAgo(metric.timestamp)}`);
+    setText('procUpdated', `snapshot ${clockTime(metric.timestamp)}`);
+  }
+
+  /* ------------------------- render: processes ------------------------ */
+  const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[ch]);
+
+  function renderProcesses(list) {
+    const body = $('procBody');
+    const mobile = $('procList');
+    const rows = Array.isArray(list) ? list.slice(0, 5) : [];
+
+    if (rows.length === 0) {
+      const empty = '<p class="rounded-lg border border-edge/70 bg-panel/60 px-3 py-6 text-center font-mono text-[11px] text-muted">No process data reported</p>';
+      if (body) body.innerHTML = `<tr><td colspan="4" class="py-6 text-center text-[11px] text-muted">No process data reported</td></tr>`;
+      if (mobile) mobile.innerHTML = empty;
+      return;
+    }
+
+    const cpuLevelOf = (cpu) => (cpu >= 50 ? 'text-crit' : cpu >= 20 ? 'text-warn' : 'text-ink');
+
+    if (body) {
+      body.innerHTML = rows.map((p, i) => {
+        const cpu = Number(p.cpu_percent) || 0;
+        const mem = Number(p.mem_percent) || 0;
+        const name = escapeHtml(p.name ?? 'unknown');
+        return `
+          <tr class="row-hover border-b border-edge/40 ${i === 0 ? 'flash' : ''}">
+            <td class="py-2 pr-3 text-muted tabular-nums">${Number(p.pid) || 0}</td>
+            <td class="py-2 pr-3 truncate max-w-[220px] text-ink" title="${name}">${name}</td>
+            <td class="py-2 pr-3 text-right tabular-nums ${cpuLevelOf(cpu)}">${cpu.toFixed(1)}</td>
+            <td class="py-2 pl-3 text-right tabular-nums text-muted">${mem.toFixed(1)}</td>
+          </tr>`;
+      }).join('');
+    }
+
+    if (mobile) {
+      mobile.innerHTML = rows.map((p) => {
+        const cpu = Number(p.cpu_percent) || 0;
+        const mem = Number(p.mem_percent) || 0;
+        return `
+          <div class="flex items-center justify-between rounded-lg border border-edge/60 bg-panel/50 px-3 py-2 font-mono text-[11px]">
+            <div class="min-w-0">
+              <p class="truncate text-ink">${escapeHtml(p.name ?? 'unknown')}</p>
+              <p class="text-[10px] text-muted">pid ${Number(p.pid) || 0}</p>
+            </div>
+            <div class="ml-3 flex shrink-0 gap-3 tabular-nums">
+              <span class="${cpuLevelOf(cpu)}">cpu ${cpu.toFixed(1)}%</span>
+              <span class="text-muted">mem ${mem.toFixed(1)}%</span>
+            </div>
+          </div>`;
+      }).join('');
+    }
+  }
+
+  /* -------------------------- render: services ------------------------ */
+  const SERVICE_STYLE = {
+    active:       ['bg-ok/10',   'text-ok',   'border-ok/30',   'active'],
+    activating:   ['bg-warn/10', 'text-warn', 'border-warn/30', 'activating'],
+    reloading:    ['bg-warn/10', 'text-warn', 'border-warn/30', 'reloading'],
+    deactivating: ['bg-warn/10', 'text-warn', 'border-warn/30', 'stopping'],
+    inactive:     ['bg-panel',   'text-muted','border-edge',    'inactive'],
+    failed:       ['bg-crit/10', 'text-crit', 'border-crit/30', 'failed'],
+    unknown:      ['bg-panel',   'text-muted','border-edge',    'unknown'],
+    'not-installed': ['bg-panel','text-muted','border-edge',    'not-installed'],
+  };
+
+  function renderServices(services) {
+    const wrap = $('servicesList');
+    if (!wrap) return;
+    const entries = services && typeof services === 'object' ? Object.entries(services) : [];
+    if (entries.length === 0) {
+      wrap.innerHTML = '<p class="rounded-lg border border-edge/70 bg-panel/60 px-3 py-6 text-center font-mono text-[11px] text-muted">No service data reported</p>';
+      return;
+    }
+    wrap.innerHTML = entries.map(([name, status]) => {
+      const key = String(status || 'unknown').toLowerCase();
+      const [bg, fg, border, label] = SERVICE_STYLE[key] || SERVICE_STYLE.unknown;
+      const dot = key === 'active' ? 'bg-ok' : key === 'failed' ? 'bg-crit' : key === 'inactive' ? 'bg-muted' : 'bg-warn';
+      return `
+        <div class="flex items-center justify-between rounded-lg border border-edge/70 bg-panel/50 px-3 py-2">
+          <div class="flex items-center gap-2">
+            <span class="h-1.5 w-1.5 rounded-full ${dot}"></span>
+            <span class="font-mono text-[12px] text-ink">${String(name).replace(/[&<>"']/g, '')}</span>
+          </div>
+          <span class="rounded-full border ${border} ${bg} px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide ${fg}">${label}</span>
+        </div>`;
+    }).join('');
+  }
+
+  /* --------------------------- render: alerts ------------------------- */
+  function renderAlerts(alerts, summary) {
+    const wrap = $('alertsList');
+    if (!wrap) return;
+    const list = Array.isArray(alerts) ? alerts : [];
+    setText('alertCount', String(summary?.total ?? list.length));
+
+    if (list.length === 0) {
+      wrap.innerHTML = '<p class="rounded-lg border border-edge/70 bg-panel/60 px-3 py-6 text-center font-mono text-[11px] text-muted">No alerts in the last 24h — all clear</p>';
+      state.lastAlertId = null;
+      return;
+    }
+
+    // Notify when a brand-new alert shows up in a poll (not on first paint).
+    const newest = list[0]?.id ?? null;
+    if (state.lastAlertId !== null && newest !== null && newest !== state.lastAlertId) {
+      toast(list[0].message || 'New alert received', 'error', 6000);
+    }
+    state.lastAlertId = newest;
+
+    wrap.innerHTML = list.map((a) => {
+      const critical = a.severity === 'critical';
+      const accent = critical ? 'border-crit/30 bg-crit/[.07]' : 'border-warn/30 bg-warn/[.07]';
+      const chip = critical ? 'text-crit bg-crit/10 border-crit/30' : 'text-warn bg-warn/10 border-warn/30';
+      const message = String(a.message ?? '').replace(/[<>]/g, '');
+      return `
+        <div class="rounded-lg border ${accent} px-3 py-2">
+          <div class="flex items-start justify-between gap-2">
+            <span class="font-mono text-[11px] leading-snug text-ink">${message}</span>
+            <span class="shrink-0 rounded border ${chip} px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wide">${critical ? 'crit' : 'warn'}</span>
+          </div>
+          <div class="mt-1 flex items-center justify-between font-mono text-[10px] text-muted">
+            <span>${String(a.hostname ?? '')}</span>
+            <span title="${a.created_at ?? ''}">${timeAgo(a.created_at)}</span>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  /* --------------------------- chart update --------------------------- */
+  function renderChart(points) {
+    if (!state.chart) return;
+    const data = Array.isArray(points) ? points : [];
+    state.chart.data.labels = data.map((p) => clockTime(p.timestamp));
+    state.chart.data.datasets[0].data = data.map((p) => Number(p.cpu) || 0);
+    state.chart.data.datasets[1].data = data.map((p) => Number(p.ram) || 0);
+    state.chart.data.datasets[2].data = data.map((p) => Number(p.disk) || 0);
+    state.chart.update('none');
+    setText('chartWindow', String(data.length || HISTORY_LIMIT));
+  }
+
+  /* ------------------------------ status ------------------------------ */
+  function setConnection(ok, text) {
+    const badge = $('connBadge');
+    const dotWrap = badge?.querySelector('.pulse-dot');
+    setText('connText', text);
+    if (dotWrap) {
+      dotWrap.className = `pulse-dot h-2 w-2 rounded-full ${ok ? 'bg-ok text-ok' : 'bg-crit text-crit'}`;
+    }
+    if (badge) {
+      badge.className = `inline-flex items-center gap-2 rounded-full border px-3 py-1.5 font-mono text-[11px] ${
+        ok ? 'border-edge bg-panel text-muted' : 'border-crit/40 bg-crit/10 text-crit'
+      }`;
+    }
+  }
+
+  /* ------------------------------ fetching ---------------------------- */
+  async function fetchJSON(url, options = {}) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(url, {
+        ...options,
+        signal: controller.signal,
+        headers: { Accept: 'application/json', ...(options.headers || {}) },
+        cache: 'no-store',
+      });
+      const text = await res.text();
+      let body = null;
+      try { body = text ? JSON.parse(text) : null; } catch (_) { body = null; }
+      if (!res.ok) {
+        const detail = body?.detail || body?.error || `HTTP ${res.status}`;
+        throw new Error(typeof detail === 'string' ? detail : `HTTP ${res.status}`);
+      }
+      return body;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function refresh(silent = true) {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const [latest, history] = await Promise.all([
+        fetchJSON('/api/metrics/latest'),
+        fetchJSON(`/api/metrics/history?limit=${HISTORY_LIMIT}`),
+      ]);
+
+      if (latest?.thresholds) state.thresholds = latest.thresholds;
+      setText('thresholdLabel',
+        `CPU>${state.thresholds.cpu}% RAM>${state.thresholds.ram}% Disk>${state.thresholds.disk}%`);
+
+      if (latest?.metric) {
+        renderCards(latest.metric);
+        renderProcesses(latest.metric.top_processes);
+        renderServices(latest.metric.services);
+        setConnection(true, 'live');
+      } else {
+        setConnection(true, 'no data yet');
+        if (!silent) toast(latest?.message || 'No metrics collected yet.', 'warn');
+      }
+
+      renderAlerts(latest?.alerts, latest?.alert_summary);
+      renderChart(history?.data);
+    } catch (err) {
+      const msg = err?.name === 'AbortError' ? 'backend timeout' : (err?.message || 'backend unreachable');
+      setConnection(false, msg.slice(0, 40));
+      if (!silent) toast(`Refresh failed: ${msg}`, 'error');
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  /* ----------------------------- controls ----------------------------- */
+  function setAutoRefresh(on) {
+    state.autoRefresh = on;
+    const btn = $('autoBtn');
+    const dot = $('autoDot');
+    const label = $('autoLabel');
+    if (btn) btn.setAttribute('aria-pressed', String(on));
+    if (dot) dot.className = `h-2 w-2 rounded-full ${on ? 'bg-ok' : 'bg-muted'}`;
+    if (label) label.textContent = on ? 'Auto-refresh 5s' : 'Paused';
+
+    if (state.timer) { clearInterval(state.timer); state.timer = null; }
+    if (on) state.timer = setInterval(() => refresh(true), POLL_MS);
+  }
+
+  async function simulateSpike() {
+    const btn = $('spikeBtn');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    const original = btn.innerHTML;
+    btn.innerHTML = '<span class="animate-pulse">Injecting…</span>';
+    try {
+      const res = await fetchJSON('/api/simulate-spike', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const s = res?.simulated || {};
+      toast(
+        `Spike injected — CPU ${fmt(s.cpu)}% · RAM ${fmt(s.ram)}% · Disk ${fmt(s.disk, 0)}% (${res?.alerts_created ?? 0} alert${res?.alerts_created === 1 ? '' : 's'})`,
+        'success', 5200,
+      );
+      await refresh(true);   // paint immediately instead of waiting for the poll
+    } catch (err) {
+      toast(`Simulation failed: ${err.message}`, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = original;
+    }
+  }
+
+  /* ------------------------------- init ------------------------------- */
+  function bind() {
+    $('autoBtn')?.addEventListener('click', () => setAutoRefresh(!state.autoRefresh));
+    $('spikeBtn')?.addEventListener('click', simulateSpike);
+    $('refreshBtn')?.addEventListener('click', () => refresh(false));
+
+    // Pause polling in background tabs to avoid pointless load; resume on focus.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      } else if (state.autoRefresh && !state.timer) {
+        refresh(true);
+        state.timer = setInterval(() => refresh(true), POLL_MS);
+      }
+    });
+
+    // Keep the footer clock ticking even between polls.
+    setInterval(() => {
+      setText('footerClock', new Date().toLocaleString([], { hour12: false }));
+    }, 1000);
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    state.chart = initChart();
+    bind();
+    setAutoRefresh(true);
+    refresh(true);
+  });
+})();
+</script>
+</body>
+</html>

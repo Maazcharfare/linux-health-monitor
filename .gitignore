@@ -1,0 +1,33 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Configuration & secrets ---
+.env
+.env.local
+*.pem
+
+# --- Runtime data (never commit metrics or the SQLite database) ---
+metrics.db
+metrics.db-wal
+metrics.db-shm
+*.db
+*.sqlite3
+data/
+collector/fallback_metrics.json
+
+# --- Logs ---
+*.log
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

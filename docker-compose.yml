@@ -1,0 +1,88 @@
+# ---------------------------------------------------------------------------
+# Linux Health Monitor - local / single-host deployment
+#
+#   docker compose up -d --build
+#   open http://localhost:8000
+#
+# Services
+#   api        FastAPI + dashboard, SQLite persisted in ./data
+#   collector  runs collect_metrics.sh once per minute against the api service
+#              (optional profile: docker compose --profile collector up -d)
+# ---------------------------------------------------------------------------
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: linux-health-monitor:latest
+    container_name: health-monitor-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # --- storage ---
+      DB_PATH: /data/metrics.db
+      # --- thresholds (override via .env or the shell) ---
+      CPU_THRESHOLD: ${CPU_THRESHOLD:-80}
+      RAM_THRESHOLD: ${RAM_THRESHOLD:-85}
+      DISK_THRESHOLD: ${DISK_THRESHOLD:-90}
+      ALERT_COOLDOWN_SECONDS: ${ALERT_COOLDOWN_SECONDS:-300}
+      # --- optional Telegram notifications ---
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      # --- misc ---
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TZ: ${TZ:-UTC}
+    volumes:
+      # SQLite persistence: the DB file lives on the host, not in the container
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - health-net
+
+  # -------------------------------------------------------------------------
+  # Optional agent container. It polls the host's real /proc inside its own
+  # namespace by DEFAULT, which reflects the container, not the host. To
+  # monitor the host itself, either:
+  #   a) run collector/collect_metrics.sh directly on the host via cron
+  #      (recommended, see README), or
+  #   b) uncomment `pid: host` below and mount the host /proc read-only.
+  # -------------------------------------------------------------------------
+  collector:
+    image: linux-health-monitor:latest
+    container_name: health-monitor-collector
+    restart: unless-stopped
+    profiles: ["collector"]        # opt-in: --profile collector
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_URL: http://api:8000/api/metrics
+      CURL_TIMEOUT: "5"
+      SERVICE_LIST: "cron ssh docker"
+      CPU_SAMPLE_SECONDS: "1"
+      TZ: ${TZ:-UTC}
+    # pid: host
+    # volumes:
+    #   - /proc:/host/proc:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        while true; do
+          /app/collector/collect_metrics.sh || echo "[collector] cycle failed, retrying in 60s"
+          sleep 60
+        done
+    networks:
+      - health-net
+
+networks:
+  health-net:
+    driver: bridge
+
+volumes: {}
