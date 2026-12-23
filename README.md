@@ -24,7 +24,7 @@ See how a Linux server is doing at a glance, get alerted when resources run high
 
 - **Collects real host metrics.** A Bash script reads CPU, memory, root disk usage, load, uptime, top processes, and selected service states.
 - **Shows live status and trends.** The responsive Chart.js dashboard refreshes every five seconds, with no frontend build step.
-- **Alerts on configurable limits.** Set CPU, RAM, and disk thresholds in `.env`; the dashboard shows the active values. Per-host, per-metric cooldowns reduce duplicate alerts. Telegram delivery is optional.
+- **Alerts on configurable limits.** Set CPU, RAM, and disk thresholds in `.env`; the dashboard shows the active values. Per-host, per-metric cooldowns reduce duplicate alerts, and a background monitor records one `host_down` alert per outage plus a `host_recovered` alert when the host returns. Telegram delivery is optional and includes host status changes.
 - **Exports recent history.** Download CSV from **Resource Trends**, or use the API for CSV or JSON.
 - **Demos without stressing the host.** **Simulate Load Spike** sends a synthetic reading through the alerting path.
 
@@ -37,7 +37,7 @@ Linux host → Bash collector (systemd / cron) → FastAPI → SQLite
                                                  └─→ Telegram (optional)
 ```
 
-FastAPI validates each snapshot, stores it, and evaluates thresholds. SQLite uses WAL mode so the dashboard can read while the collector writes. If delivery fails, the collector saves only the latest failed payload locally; it does not replay missed samples.
+FastAPI validates each snapshot (unknown fields are rejected and `usage_percent` is required in `cpu`, `memory`, and `disk`), stores it, and evaluates thresholds. A background task periodically checks host liveness and prunes old rows; `GET /api/health` is read-only. SQLite uses WAL mode so the dashboard can read while the collector writes. If delivery fails, the collector saves only the latest failed payload locally; it does not replay missed samples.
 
 ## Quick Start
 
@@ -74,11 +74,13 @@ Edit [`.env.example`](.env.example)'s settings in your local `.env`, then restar
 | Setting | Default | Behavior |
 | --- | --- | --- |
 | `CPU_THRESHOLD`, `RAM_THRESHOLD`, `DISK_THRESHOLD` | `80`, `85`, `90` | Percentages from 0 to 100; decimals allowed. Alerts fire strictly above the limit. A value of `100` disables that rule; invalid values fall back to defaults. |
-| `ALERT_COOLDOWN_SECONDS` | `300` | Suppresses repeat alerts for the same host and metric. Set `0` to disable suppression. |
+| `ALERT_COOLDOWN_SECONDS` | `300` | Suppresses repeat threshold alerts for the same host and metric. Set `0` to disable suppression. Does not apply to host-down/recovery alerts. |
 | `HISTORY_LIMIT_MAX` | `1000` | Maximum number of rows returned by history and export. |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | unset | Set both to enable Telegram delivery. Keep `.env` out of Git. |
-| `RETENTION_DAYS` | `30` | Prune metrics and alerts older than this many days on startup and during ingest. `0` disables pruning. |
-| `HOST_DOWN_SECONDS` | `180` | Raise a `host_down` alert when a host has not reported within this window, respecting the alert cooldown. `0` disables host-down alerts. |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | unset | Set both to enable Telegram delivery for threshold, host-down, and recovery alerts. `notified` is set only after Telegram accepts the message. Keep `.env` out of Git. |
+| `TELEGRAM_TIMEOUT` | `5` | Seconds to wait for the Telegram API before giving up. |
+| `RETENTION_DAYS` | `30` | Prune metrics and alerts older than this many days on startup and in the periodic background task. When greater than `0`, ingest rejects samples older than this window with HTTP `422` before storing or alerting. `0` disables pruning and the timestamp check. |
+| `HOST_DOWN_SECONDS` | `180` | Background task raises a `host_down` alert once per outage when a real host has not reported within this window, regardless of cooldown or acknowledgement; a `host_recovered` alert is created and sent when it reports again. Simulated `-spike` demo hosts are excluded; real hostnames ending in `-spike` are monitored normally. `0` disables host-down alerts. |
+| `MONITOR_INTERVAL_SECONDS` | `30` | How often the background host-down check and retention prune run. |
 | `API_KEY` | unset | When set, write endpoints require the `X-API-Key` header. Leave blank for unauthenticated local use. |
 | `CORS_ORIGIN` | `http://localhost:8000` | The single browser origin allowed to make cross-origin requests. |
 
@@ -89,14 +91,14 @@ Interactive reference: [localhost:8000/docs](http://localhost:8000/docs).
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | GET | `/` | Live dashboard |
-| POST | `/api/metrics` | Ingest a Linux snapshot and evaluate alerts |
+| POST | `/api/metrics` | Ingest a validated Linux snapshot and evaluate alerts; rejects samples older than the retention window with `422` |
 | GET | `/api/metrics/latest` | Latest snapshot, recent alerts, and active thresholds |
 | GET | `/api/metrics/history?limit=30&hostname=web-01` | Recent chart samples, oldest to newest; optional `hostname` filter |
 | GET | `/api/metrics/export?format=csv&limit=100` | Download recent samples with hostname; `format=json` returns the same fields as a JSON attachment |
 | GET | `/api/alerts?limit=50&hours=24` | Alert log filtered by time window |
 | POST | `/api/alerts/{id}/ack` | Mark an alert as acknowledged (requires `X-API-Key` when configured) |
 | POST | `/api/simulate-spike` | Inject a synthetic sample and bypass alert cooldown |
-| GET | `/api/health` | SQLite readiness and row counts |
+| GET | `/api/health` | Read-only SQLite readiness and row counts |
 
 Exports select the latest 100 rows by default, up to `HISTORY_LIMIT_MAX`, and return them oldest first. For example:
 

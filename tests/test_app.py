@@ -10,15 +10,19 @@ Runs against a throwaway SQLite file so your real metrics.db is untouched.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import csv
 import html
 import importlib
 import io
 import json
+import logging
 import os
 import sqlite3
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -50,6 +54,7 @@ def make_client(tmp_path, monkeypatch):
             "ALERT_COOLDOWN_SECONDS": "0",   # deterministic alert counts by default
             "RETENTION_DAYS": "30",
             "HOST_DOWN_SECONDS": "0",        # enabled explicitly by host-down tests
+            "MONITOR_INTERVAL_SECONDS": "3600",  # background loop stays out of the way
             "CPU_THRESHOLD": "80",
             "RAM_THRESHOLD": "85",
             "DISK_THRESHOLD": "90",
@@ -153,7 +158,11 @@ def test_cors_preflight_allows_only_configured_origin(make_client):
 ])
 def test_metric_collection_length_limits(client, field, items):
     at_limit = items[:50] if isinstance(items, list) else dict(list(items.items())[:50])
-    base = {"cpu": {}, "memory": {}, "disk": {}}
+    base = {
+        "cpu": {"usage_percent": 0},
+        "memory": {"usage_percent": 0},
+        "disk": {"usage_percent": 0},
+    }
     assert client.post("/api/metrics", json={**base, field: at_limit}).status_code == 201
 
     response = client.post("/api/metrics", json={**base, field: items})
@@ -202,7 +211,12 @@ def test_nested_roundtrip_of_processes_and_services(client):
 
 
 def test_minimal_payload_uses_defaults(client):
-    res = client.post("/api/metrics", json={"cpu": {}, "memory": {}, "disk": {}})
+    payload = {
+        "cpu": {"usage_percent": 0},
+        "memory": {"usage_percent": 0},
+        "disk": {"usage_percent": 0},
+    }
+    res = client.post("/api/metrics", json=payload)
     assert res.status_code == 201
     metric = client.get("/api/metrics/latest").json()["metric"]
     assert metric["hostname"] == "unknown"
@@ -210,9 +224,14 @@ def test_minimal_payload_uses_defaults(client):
 
 
 def test_invalid_cpu_percentage_rejected(client):
-    payload = {"cpu": {"usage_percent": 240}, "memory": {}, "disk": {}}
+    payload = {
+        "cpu": {"usage_percent": 240},
+        "memory": {"usage_percent": 0},
+        "disk": {"usage_percent": 0},
+    }
     res = client.post("/api/metrics", json=payload)
     assert res.status_code == 422
+    assert res.json()["detail"][0]["loc"] == ["body", "cpu", "usage_percent"]
 
 
 def test_far_future_timestamp_clamped_to_server_time(client):
@@ -236,6 +255,54 @@ def test_malformed_json_rejected(client):
         "/api/metrics", content="{nope", headers={"Content-Type": "application/json"}
     )
     assert res.status_code == 422
+
+
+@pytest.mark.parametrize("path", [
+    ("cpu",),
+    ("memory",),
+    ("disk",),
+    ("uptime",),
+    ("load_average",),
+    ("top_processes", 0),
+])
+def test_unknown_nested_field_rejected(client, path):
+    payload = copy.deepcopy(SAMPLE)
+    target = payload
+    for key in path:
+        target = target[key]
+    target["unexpected_field"] = 1
+    res = client.post("/api/metrics", json=payload)
+    assert res.status_code == 422
+    assert res.json()["detail"][0]["loc"] == ["body", *path, "unexpected_field"]
+
+
+@pytest.mark.parametrize("block", ["cpu", "memory", "disk"])
+def test_usage_percent_required_in_blocks(client, block):
+    payload = copy.deepcopy(SAMPLE)
+    del payload[block]["usage_percent"]
+    res = client.post("/api/metrics", json=payload)
+    assert res.status_code == 422
+    detail = res.json()["detail"][0]
+    assert detail["loc"] == ["body", block, "usage_percent"]
+    assert detail["type"] == "missing"
+
+
+def test_sample_older_than_retention_rejected_before_storage(make_client):
+    client = make_client(RETENTION_DAYS=30)
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    res = client.post("/api/metrics", json=dict(spike_payload(), timestamp=old_ts))
+    assert res.status_code == 422
+    assert "retention" in res.json()["detail"].lower()
+    with sqlite3.connect(client.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM metrics").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 0
+
+
+def test_old_timestamp_allowed_when_retention_disabled(make_client):
+    client = make_client(RETENTION_DAYS=0)
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    res = client.post("/api/metrics", json=dict(SAMPLE, timestamp=old_ts))
+    assert res.status_code == 201
 
 
 # ---------------------------------------------------------------- alerts ----
@@ -549,8 +616,83 @@ def test_telegram_escapes_dynamic_html(make_client, monkeypatch):
     assert hostname not in captured["text"]
 
 
+def _install_fake_telegram(monkeypatch, app_module):
+    captured = []
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"ok": True}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None):
+            captured.append(json["text"])
+            return FakeResponse()
+
+    monkeypatch.setattr(app_module.httpx, "AsyncClient", FakeAsyncClient)
+    return captured
+
+
+def test_telegram_notified_for_host_down_and_recovery(make_client, monkeypatch):
+    client = make_client(
+        TELEGRAM_BOT_TOKEN="token",
+        TELEGRAM_CHAT_ID="123",
+        HOST_DOWN_SECONDS=60,
+        ALERT_COOLDOWN_SECONDS=300,
+    )
+    import backend.app as app_module
+
+    captured = _install_fake_telegram(monkeypatch, app_module)
+    old_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with sqlite3.connect(client.db_path) as conn:
+        conn.execute(
+            """INSERT INTO metrics (hostname, collected_at, cpu_percent, ram_percent, disk_percent)
+               VALUES (?, ?, ?, ?, ?)""",
+            ("stale-host", old_ts, 1, 1, 1),
+        )
+        conn.commit()
+
+    created = asyncio.run(app_module.monitor_cycle())
+    assert [a["metric"] for a in created] == ["host_down"]
+    assert len(captured) == 1
+    assert "stale-host" in captured[0]
+    assert "has not reported" in captured[0]
+
+    with sqlite3.connect(client.db_path) as conn:
+        row = conn.execute(
+            "SELECT notified FROM alerts WHERE metric = 'host_down' AND hostname = 'stale-host'"
+        ).fetchone()
+    assert row is not None and row[0] == 1
+
+    recovery = client.post("/api/metrics", json=dict(SAMPLE, hostname="stale-host"))
+    assert recovery.status_code == 201
+    assert [a["metric"] for a in recovery.json()["alerts"]] == ["host_recovered"]
+    assert len(captured) == 2
+    assert "recovered" in captured[1]
+    assert "stale-host" in captured[1]
+
+    with sqlite3.connect(client.db_path) as conn:
+        rows = dict(conn.execute(
+            "SELECT metric, notified FROM alerts WHERE hostname = 'stale-host'"
+        ).fetchall())
+    assert rows == {"host_down": 1, "host_recovered": 1}
+
+
 def test_retention_prunes_old_metrics_and_alerts(make_client):
     client = make_client(RETENTION_DAYS=30)
+    import backend.app as app_module
+
     old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with sqlite3.connect(client.db_path) as conn:
         cursor = conn.execute(
@@ -567,6 +709,8 @@ def test_retention_prunes_old_metrics_and_alerts(make_client):
         conn.commit()
 
     assert client.post("/api/metrics", json=SAMPLE).status_code == 201
+    # Pruning no longer runs during ingest; the monitor task runs it periodically.
+    app_module.prune_old_data()
 
     with sqlite3.connect(client.db_path) as conn:
         hosts = {row[0] for row in conn.execute("SELECT hostname FROM metrics")}
@@ -576,8 +720,10 @@ def test_retention_prunes_old_metrics_and_alerts(make_client):
     assert "old alert" not in messages
 
 
-def test_host_down_alert_respects_cooldown(make_client):
+def test_host_down_alert_created_once_per_outage(make_client):
     client = make_client(HOST_DOWN_SECONDS=60, ALERT_COOLDOWN_SECONDS=300)
+    import backend.app as app_module
+
     old_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with sqlite3.connect(client.db_path) as conn:
         conn.execute(
@@ -587,8 +733,7 @@ def test_host_down_alert_respects_cooldown(make_client):
         )
         conn.commit()
 
-    health = client.get("/api/health").json()
-    assert health["alerts_stored"] == 1
+    asyncio.run(app_module.monitor_cycle())
     down = [
         alert for alert in client.get("/api/alerts?hours=24").json()["data"]
         if alert["metric"] == "host_down"
@@ -596,13 +741,216 @@ def test_host_down_alert_respects_cooldown(make_client):
     assert len(down) == 1
     assert down[0]["hostname"] == "stale-host"
 
-    # Second check inside the cooldown window must not duplicate the alert.
-    client.get("/api/health")
+    # Acknowledging or re-checking inside the cooldown must not duplicate it.
+    assert client.post(f"/api/alerts/{down[0]['id']}/ack").status_code == 200
+    assert asyncio.run(app_module.monitor_cycle()) == []
     down = [
         alert for alert in client.get("/api/alerts?hours=24").json()["data"]
         if alert["metric"] == "host_down"
     ]
     assert len(down) == 1
+
+    # The host reporting again creates exactly one host_recovered alert.
+    recovered = client.post(
+        "/api/metrics", json=dict(SAMPLE, hostname="stale-host")
+    )
+    assert recovered.status_code == 201
+    assert [a["metric"] for a in recovered.json()["alerts"]] == ["host_recovered"]
+    alerts = client.get("/api/alerts?hours=24").json()["data"]
+    assert [a["metric"] for a in alerts if a["hostname"] == "stale-host"].count("host_recovered") == 1
+
+    # Reporting again while healthy does not repeat the recovery alert.
+    again = client.post("/api/metrics", json=dict(SAMPLE, hostname="stale-host"))
+    assert again.status_code == 201
+    assert again.json()["alerts"] == []
+
+    # A later outage produces a new host_down alert.
+    with sqlite3.connect(client.db_path) as conn:
+        conn.execute(
+            "UPDATE metrics SET collected_at = ? WHERE hostname = ?",
+            (old_ts, "stale-host"),
+        )
+        conn.commit()
+    asyncio.run(app_module.monitor_cycle())
+    down = [
+        alert for alert in client.get("/api/alerts?hours=24").json()["data"]
+        if alert["metric"] == "host_down" and alert["hostname"] == "stale-host"
+    ]
+    assert len(down) == 2
+
+
+# ---------------------------------------------------------- host monitor ---
+def test_health_endpoint_is_read_only(make_client):
+    client = make_client(HOST_DOWN_SECONDS=60, RETENTION_DAYS=30)
+    stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with sqlite3.connect(client.db_path) as conn:
+        conn.execute(
+            """INSERT INTO metrics (hostname, collected_at, cpu_percent, ram_percent, disk_percent)
+               VALUES (?, ?, ?, ?, ?)""",
+            ("stale-host", stale_ts, 1, 1, 1),
+        )
+        conn.execute(
+            """INSERT INTO metrics (hostname, collected_at, cpu_percent, ram_percent, disk_percent)
+               VALUES (?, ?, ?, ?, ?)""",
+            ("old-host", old_ts, 1, 1, 1),
+        )
+        conn.commit()
+
+    health = client.get("/api/health").json()
+    assert health["status"] == "ok"
+    assert health["alerts_stored"] == 0
+    with sqlite3.connect(client.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == 0
+        hosts = {row[0] for row in conn.execute("SELECT hostname FROM metrics")}
+    assert hosts == {"stale-host", "old-host"}
+
+
+def test_monitor_cycle_checks_hosts_and_prunes(make_client):
+    client = make_client(HOST_DOWN_SECONDS=60, RETENTION_DAYS=30)
+    import backend.app as app_module
+
+    stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with sqlite3.connect(client.db_path) as conn:
+        conn.execute(
+            """INSERT INTO metrics (hostname, collected_at, cpu_percent, ram_percent, disk_percent)
+               VALUES (?, ?, ?, ?, ?)""",
+            ("stale-host", stale_ts, 1, 1, 1),
+        )
+        cursor = conn.execute(
+            """INSERT INTO metrics (hostname, collected_at, cpu_percent, ram_percent, disk_percent)
+               VALUES (?, ?, ?, ?, ?)""",
+            ("old-host", old_ts, 1, 1, 1),
+        )
+        old_metric_id = cursor.lastrowid
+        conn.execute(
+            """INSERT INTO alerts (metric_id, hostname, metric, value, threshold, message, severity, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (old_metric_id, "old-host", "cpu", 99, 80, "old alert", "critical", old_ts),
+        )
+        conn.commit()
+
+    created = asyncio.run(app_module.monitor_cycle())
+    assert [a["metric"] for a in created] == ["host_down"]
+    assert created[0]["hostname"] == "stale-host"
+
+    with sqlite3.connect(client.db_path) as conn:
+        hosts = {row[0] for row in conn.execute("SELECT hostname FROM metrics")}
+        messages = {row[0] for row in conn.execute("SELECT message FROM alerts")}
+    assert hosts == {"stale-host"}
+    assert "old alert" not in messages
+    assert any("stale-host" in message for message in messages)
+
+
+def test_simulated_hosts_never_raise_host_down_but_real_spike_suffix_is_tracked(make_client):
+    client = make_client(HOST_DOWN_SECONDS=60)
+    import backend.app as app_module
+
+    old_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    real = client.post(
+        "/api/metrics", json=dict(SAMPLE, hostname="prod-spike", timestamp=old_ts)
+    )
+    assert real.status_code == 201
+
+    spike = client.post("/api/simulate-spike")
+    assert spike.status_code == 201
+    sim_host = spike.json()["simulated"]["hostname"]
+    assert sim_host.endswith("-spike")
+    with sqlite3.connect(client.db_path) as conn:
+        conn.execute(
+            "UPDATE metrics SET collected_at = ? WHERE hostname = ?",
+            (old_ts, sim_host),
+        )
+        conn.commit()
+
+    asyncio.run(app_module.monitor_cycle())
+    down = [
+        alert for alert in client.get("/api/alerts?hours=24").json()["data"]
+        if alert["metric"] == "host_down"
+    ]
+    assert [alert["hostname"] for alert in down] == ["prod-spike"]
+
+
+def test_monitor_loop_logs_errors_and_keeps_running(monkeypatch, caplog):
+    import backend.app as app_module
+
+    calls = {"n": 0}
+
+    def flaky_cycle():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("boom")
+        return []
+
+    monkeypatch.setattr(app_module, "_run_monitor_cycle", flaky_cycle)
+
+    async def run_loop():
+        with caplog.at_level(logging.ERROR, logger="health-monitor"):
+            task = asyncio.create_task(app_module.monitor_loop(interval=0.01))
+            await asyncio.sleep(0.06)
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return task
+
+    task = asyncio.run(run_loop())
+    assert calls["n"] >= 2
+    assert task.cancelled()
+    assert "Health monitor cycle failed" in caplog.text
+
+
+def test_lifespan_starts_and_cancels_periodic_monitor_task(tmp_path, monkeypatch):
+    db_path = tmp_path / "lifecycle.db"
+    env = {
+        "DB_PATH": str(db_path),
+        "ALERT_COOLDOWN_SECONDS": "0",
+        "RETENTION_DAYS": "30",
+        "HOST_DOWN_SECONDS": "60",
+        "MONITOR_INTERVAL_SECONDS": "0.05",
+        "CPU_THRESHOLD": "80",
+        "RAM_THRESHOLD": "85",
+        "DISK_THRESHOLD": "90",
+        "API_KEY": "",
+        "TELEGRAM_BOT_TOKEN": "",
+        "TELEGRAM_CHAT_ID": "",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    import backend.app as app_module
+    importlib.reload(app_module)
+
+    with TestClient(app_module.app) as c:
+        task = app_module.app.state.monitor_task
+        assert task is not None
+        assert not task.done()
+
+        stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                """INSERT INTO metrics (hostname, collected_at, cpu_percent, ram_percent, disk_percent)
+                   VALUES (?, ?, ?, ?, ?)""",
+                ("stale-host", stale_ts, 1, 1, 1),
+            )
+            conn.commit()
+
+        deadline = time.time() + 2
+        count = 0
+        while time.time() < deadline:
+            with sqlite3.connect(db_path) as conn:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM alerts WHERE metric = 'host_down'"
+                ).fetchone()[0]
+            if count:
+                break
+            time.sleep(0.02)
+        assert count == 1
+
+    assert task.cancelled()
 
 
 # -------------------------------------------------- collector integration ---
@@ -627,6 +975,8 @@ def test_collector_emits_valid_json():
     assert isinstance(payload["top_processes"], list)
     assert len(payload["top_processes"]) <= 5
     assert isinstance(payload["services"], dict)
+    import backend.app as app_module
+    app_module.MetricIn.model_validate(payload)
 
 
 @pytest.mark.skipif(not COLLECTOR.exists(), reason="collector missing")

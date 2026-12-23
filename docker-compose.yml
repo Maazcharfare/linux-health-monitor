@@ -27,12 +27,17 @@ services:
       RAM_THRESHOLD: ${RAM_THRESHOLD:-85}
       DISK_THRESHOLD: ${DISK_THRESHOLD:-90}
       ALERT_COOLDOWN_SECONDS: ${ALERT_COOLDOWN_SECONDS:-300}
+      # --- retention and host-down detection ---
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      HOST_DOWN_SECONDS: ${HOST_DOWN_SECONDS:-180}
+      MONITOR_INTERVAL_SECONDS: ${MONITOR_INTERVAL_SECONDS:-30}
       # --- API access ---
       API_KEY: ${API_KEY:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8000}
       # --- optional Telegram notifications ---
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_TIMEOUT: ${TELEGRAM_TIMEOUT:-5}
       # --- misc ---
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       HISTORY_LIMIT_MAX: ${HISTORY_LIMIT_MAX:-1000}
