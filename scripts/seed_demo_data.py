@@ -114,7 +114,7 @@ def main() -> int:
         try:
             health = client.get(f"{args.url.rstrip('/')}/api/health")
             health.raise_for_status()
-            print(f"backend ok  ·  db={health.json().get('database')}")
+            print(f"backend ok  ·  metrics={health.json().get('metrics_stored')}")
         except Exception as exc:  # noqa: BLE001
             print(f"error: cannot reach backend at {args.url}: {exc}", file=sys.stderr)
             print("hint: start it with 'uvicorn backend.app:app --port 8000'", file=sys.stderr)

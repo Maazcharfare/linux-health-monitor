@@ -77,6 +77,10 @@ Edit [`.env.example`](.env.example)'s settings in your local `.env`, then restar
 | `ALERT_COOLDOWN_SECONDS` | `300` | Suppresses repeat alerts for the same host and metric. Set `0` to disable suppression. |
 | `HISTORY_LIMIT_MAX` | `1000` | Maximum number of rows returned by history and export. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | unset | Set both to enable Telegram delivery. Keep `.env` out of Git. |
+| `RETENTION_DAYS` | `30` | Prune metrics and alerts older than this many days on startup and during ingest. `0` disables pruning. |
+| `HOST_DOWN_SECONDS` | `180` | Raise a `host_down` alert when a host has not reported within this window, respecting the alert cooldown. `0` disables host-down alerts. |
+| `API_KEY` | unset | When set, write endpoints require the `X-API-Key` header. Leave blank for unauthenticated local use. |
+| `CORS_ORIGIN` | `http://localhost:8000` | The single browser origin allowed to make cross-origin requests. |
 
 ## API Endpoints
 
@@ -87,9 +91,10 @@ Interactive reference: [localhost:8000/docs](http://localhost:8000/docs).
 | GET | `/` | Live dashboard |
 | POST | `/api/metrics` | Ingest a Linux snapshot and evaluate alerts |
 | GET | `/api/metrics/latest` | Latest snapshot, recent alerts, and active thresholds |
-| GET | `/api/metrics/history?limit=30` | Recent chart samples, oldest to newest |
+| GET | `/api/metrics/history?limit=30&hostname=web-01` | Recent chart samples, oldest to newest; optional `hostname` filter |
 | GET | `/api/metrics/export?format=csv&limit=100` | Download recent samples with hostname; `format=json` returns the same fields as a JSON attachment |
 | GET | `/api/alerts?limit=50&hours=24` | Alert log filtered by time window |
+| POST | `/api/alerts/{id}/ack` | Mark an alert as acknowledged (requires `X-API-Key` when configured) |
 | POST | `/api/simulate-spike` | Inject a synthetic sample and bypass alert cooldown |
 | GET | `/api/health` | SQLite readiness and row counts |
 
@@ -115,7 +120,7 @@ journalctl -u collect-metrics.service -n 20
 
 The collector defaults to the local API. To override `API_URL` or another collector setting, use `/etc/linux-health-monitor/collector.env` (`KEY=value` lines). Failed deliveries save the latest payload in `/var/lib/linux-health-monitor/fallback_metrics.json`.
 
-**Deployment boundary:** The API has no built-in authentication, including ingest, export, and spike simulation. Keep it on loopback or a trusted private network; use an authenticated TLS reverse proxy for remote access. Back up SQLite and define retention for long-running instances.
+**Authentication and CORS:** Set `API_KEY` to require the `X-API-Key` header on write endpoints: `POST /api/metrics`, `POST /api/simulate-spike`, and `POST /api/alerts/{id}/ack`. When `API_KEY` is empty, those endpoints are unauthenticated. `GET` endpoints (including history, export, alerts, and health) remain public. `CORS_ORIGIN` allows cross-origin browser requests from exactly one origin (scheme, host, and port); it is not an authentication boundary. Keep the API on loopback or a trusted private network; use an authenticated TLS reverse proxy for remote access. Back up SQLite and configure `RETENTION_DAYS` for long-running instances.
 
 ## Running Tests
 

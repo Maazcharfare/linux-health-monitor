@@ -11,6 +11,7 @@ Runs against a throwaway SQLite file so your real metrics.db is untouched.
 from __future__ import annotations
 
 import csv
+import html
 import importlib
 import io
 import json
@@ -20,6 +21,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -46,6 +48,8 @@ def make_client(tmp_path, monkeypatch):
         defaults = {
             "DB_PATH": str(db_path),
             "ALERT_COOLDOWN_SECONDS": "0",   # deterministic alert counts by default
+            "RETENTION_DAYS": "30",
+            "HOST_DOWN_SECONDS": "0",        # enabled explicitly by host-down tests
             "CPU_THRESHOLD": "80",
             "RAM_THRESHOLD": "85",
             "DISK_THRESHOLD": "90",
@@ -149,11 +153,23 @@ def test_cors_preflight_allows_only_configured_origin(make_client):
 ])
 def test_metric_collection_length_limits(client, field, items):
     at_limit = items[:50] if isinstance(items, list) else dict(list(items.items())[:50])
-    assert client.post("/api/metrics", json={field: at_limit}).status_code == 201
+    base = {"cpu": {}, "memory": {}, "disk": {}}
+    assert client.post("/api/metrics", json={**base, field: at_limit}).status_code == 201
 
-    response = client.post("/api/metrics", json={field: items})
+    response = client.post("/api/metrics", json={**base, field: items})
     assert response.status_code == 422
     assert response.json()["detail"][0]["loc"] == ["body", field]
+
+
+def test_empty_payload_rejected(client):
+    response = client.post("/api/metrics", json={})
+    assert response.status_code == 422
+
+
+def test_unknown_top_level_field_rejected(client):
+    response = client.post("/api/metrics", json=dict(SAMPLE, typo_field=1))
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "typo_field"]
 
 
 def test_latest_is_empty_on_first_boot(client):
@@ -186,7 +202,7 @@ def test_nested_roundtrip_of_processes_and_services(client):
 
 
 def test_minimal_payload_uses_defaults(client):
-    res = client.post("/api/metrics", json={})
+    res = client.post("/api/metrics", json={"cpu": {}, "memory": {}, "disk": {}})
     assert res.status_code == 201
     metric = client.get("/api/metrics/latest").json()["metric"]
     assert metric["hostname"] == "unknown"
@@ -194,8 +210,18 @@ def test_minimal_payload_uses_defaults(client):
 
 
 def test_invalid_cpu_percentage_rejected(client):
-    res = client.post("/api/metrics", json={"cpu": {"usage_percent": 240}})
+    payload = {"cpu": {"usage_percent": 240}, "memory": {}, "disk": {}}
+    res = client.post("/api/metrics", json=payload)
     assert res.status_code == 422
+
+
+def test_far_future_timestamp_clamped_to_server_time(client):
+    future = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    res = client.post("/api/metrics", json=dict(SAMPLE, timestamp=future))
+    assert res.status_code == 201
+    stored = client.get("/api/metrics/latest").json()["metric"]["timestamp"]
+    parsed = datetime.fromisoformat(stored.replace("Z", "+00:00"))
+    assert abs((datetime.now(timezone.utc) - parsed).total_seconds()) < 60
 
 
 def test_ram_used_clamped_to_total(client):
@@ -318,14 +344,25 @@ def test_history_empty_database(client):
     assert body["count"] == 0
 
 
+def test_history_filters_by_hostname(client):
+    for host, cpu in (("host-a", 10), ("host-b", 20), ("host-a", 30)):
+        payload = spike_payload(cpu=cpu, ram=10, disk=10, host=host)
+        assert client.post("/api/metrics", json=payload).status_code == 201
+    body = client.get("/api/metrics/history", params={"hostname": "host-a"}).json()
+    assert body["count"] == 2
+    assert [point["cpu"] for point in body["data"]] == [10, 30]
+    assert [point["id"] for point in body["data"]]  # ids still present
+
+
 # ----------------------------------------------------------------- export ---
 EXPORT_COLUMNS = ["id", "timestamp", "cpu", "ram", "disk", "load_1", "hostname"]
 EXPORT_PATH = "/api/metrics/export"
 
 
 def test_csv_export_downloads_recent_samples_in_time_order(client):
+    base = datetime.now(timezone.utc) - timedelta(days=1)
     for index, hostname in [(3, 'worker,"b"'), (1, "old"), (2, "newer")]:
-        timestamp = f"2026-01-01T00:0{index}:00Z"
+        timestamp = (base + timedelta(minutes=index)).strftime("%Y-%m-%dT%H:%M:%SZ")
         payload = dict(SAMPLE, timestamp=timestamp, hostname=hostname)
         assert client.post("/api/metrics", json=payload).status_code == 201
 
@@ -335,16 +372,18 @@ def test_csv_export_downloads_recent_samples_in_time_order(client):
     assert response.headers["content-disposition"] == 'attachment; filename="metrics.csv"'
     reader = csv.DictReader(io.StringIO(response.text))
     assert reader.fieldnames == EXPORT_COLUMNS
+    expected_newer = (base + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expected_worker = (base + timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert [(r["hostname"], r["timestamp"], r["cpu"]) for r in reader] == [
-        ("newer", "2026-01-01T00:02:00Z", "12.5"),
-        ('worker,"b"', "2026-01-01T00:03:00Z", "12.5"),
+        ("newer", expected_newer, "12.5"),
+        ('worker,"b"', expected_worker, "12.5"),
     ]
 
 
 def test_json_export_respects_configured_cap_and_breaks_timestamp_ties(make_client):
     client = make_client(HISTORY_LIMIT_MAX=2)
     hostname = "worker-01"
-    timestamp = "2026-01-01T00:00:00Z"
+    timestamp = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     for cpu in (10, 20, 30):
         payload = dict(spike_payload(cpu=cpu, ram=15, disk=25, host=hostname), timestamp=timestamp)
         assert client.post("/api/metrics", json=payload).status_code == 201
@@ -438,6 +477,132 @@ def test_alert_list_endpoint(client):
     client.post("/api/metrics", json=spike_payload())
     body = client.get("/api/alerts?limit=10").json()
     assert body["count"] == 3
+
+
+def test_health_does_not_expose_db_path(client):
+    body = client.get("/api/health").json()
+    assert "database" not in body
+    assert "db_path" not in body
+    assert str(client.db_path) not in json.dumps(body)
+
+
+def test_ack_alert_endpoint_and_auth(make_client):
+    client = make_client(API_KEY="test-key")
+    headers = {"X-API-Key": "test-key"}
+    res = client.post(
+        "/api/metrics",
+        json=spike_payload(cpu=95, ram=10, disk=10),
+        headers=headers,
+    )
+    alert_id = res.json()["alerts"][0]["id"]
+
+    assert client.post(f"/api/alerts/{alert_id}/ack").status_code == 401
+    ack = client.post(f"/api/alerts/{alert_id}/ack", headers=headers)
+    assert ack.status_code == 200
+    assert ack.json()["acknowledged"] is True
+    assert ack.json()["alert"]["acknowledged"] is True
+
+    with sqlite3.connect(client.db_path) as conn:
+        assert conn.execute(
+            "SELECT acknowledged FROM alerts WHERE id = ?", (alert_id,)
+        ).fetchone()[0] == 1
+
+    missing = client.post("/api/alerts/999999/ack", headers=headers)
+    assert missing.status_code == 404
+
+
+def test_telegram_escapes_dynamic_html(make_client, monkeypatch):
+    client = make_client(TELEGRAM_BOT_TOKEN="token", TELEGRAM_CHAT_ID="123")
+    import backend.app as app_module
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"ok": True}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None):
+            captured["text"] = json["text"]
+            return FakeResponse()
+
+    monkeypatch.setattr(app_module.httpx, "AsyncClient", FakeAsyncClient)
+    hostname = "<b>bad&host</b>"
+    res = client.post(
+        "/api/metrics",
+        json=spike_payload(cpu=95, ram=10, disk=10, host=hostname),
+    )
+    assert res.status_code == 201
+    assert html.escape(hostname) in captured["text"]
+    assert hostname not in captured["text"]
+
+
+def test_retention_prunes_old_metrics_and_alerts(make_client):
+    client = make_client(RETENTION_DAYS=30)
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with sqlite3.connect(client.db_path) as conn:
+        cursor = conn.execute(
+            """INSERT INTO metrics (hostname, collected_at, cpu_percent, ram_percent, disk_percent)
+               VALUES (?, ?, ?, ?, ?)""",
+            ("old-host", old_ts, 10, 10, 10),
+        )
+        old_metric_id = cursor.lastrowid
+        conn.execute(
+            """INSERT INTO alerts (metric_id, hostname, metric, value, threshold, message, severity, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (old_metric_id, "old-host", "cpu", 99, 80, "old alert", "critical", old_ts),
+        )
+        conn.commit()
+
+    assert client.post("/api/metrics", json=SAMPLE).status_code == 201
+
+    with sqlite3.connect(client.db_path) as conn:
+        hosts = {row[0] for row in conn.execute("SELECT hostname FROM metrics")}
+        messages = {row[0] for row in conn.execute("SELECT message FROM alerts")}
+    assert "old-host" not in hosts
+    assert "test-host" in hosts
+    assert "old alert" not in messages
+
+
+def test_host_down_alert_respects_cooldown(make_client):
+    client = make_client(HOST_DOWN_SECONDS=60, ALERT_COOLDOWN_SECONDS=300)
+    old_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with sqlite3.connect(client.db_path) as conn:
+        conn.execute(
+            """INSERT INTO metrics (hostname, collected_at, cpu_percent, ram_percent, disk_percent)
+               VALUES (?, ?, ?, ?, ?)""",
+            ("stale-host", old_ts, 1, 1, 1),
+        )
+        conn.commit()
+
+    health = client.get("/api/health").json()
+    assert health["alerts_stored"] == 1
+    down = [
+        alert for alert in client.get("/api/alerts?hours=24").json()["data"]
+        if alert["metric"] == "host_down"
+    ]
+    assert len(down) == 1
+    assert down[0]["hostname"] == "stale-host"
+
+    # Second check inside the cooldown window must not duplicate the alert.
+    client.get("/api/health")
+    down = [
+        alert for alert in client.get("/api/alerts?hours=24").json()["data"]
+        if alert["metric"] == "host_down"
+    ]
+    assert len(down) == 1
 
 
 # -------------------------------------------------- collector integration ---

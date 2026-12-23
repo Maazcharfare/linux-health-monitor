@@ -9,11 +9,7 @@ uvicorn[standard]==0.34.0
 
 # Data validation / settings
 pydantic==2.10.4
-pydantic-settings==2.7.1
 python-dotenv==1.0.1
 
 # Outbound HTTP for Telegram notifications
 httpx==0.28.1
-
-# Multipart form support (harmless here, needed if you add file uploads)
-python-multipart==0.0.20

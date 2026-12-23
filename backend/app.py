@@ -19,6 +19,7 @@ Environment variables (see .env.example):
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import logging
@@ -36,7 +37,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ---------------------------------------------------------------------------
 # Bootstrap: environment + paths
@@ -99,6 +100,12 @@ class Settings:
     TELEGRAM_TIMEOUT: float = _env_float("TELEGRAM_TIMEOUT", 5.0)
 
     HISTORY_LIMIT_MAX: int = _env_int("HISTORY_LIMIT_MAX", 1000)
+    # Rows older than this many days are pruned on startup and during ingest.
+    # A value of 0 or less disables pruning.
+    RETENTION_DAYS: int = _env_int("RETENTION_DAYS", 30)
+    # Create a host_down alert when a host has not reported within this window.
+    # A value of 0 disables host-down detection.
+    HOST_DOWN_SECONDS: int = _env_int("HOST_DOWN_SECONDS", 180)
     API_KEY: str = os.getenv("API_KEY", "")
     CORS_ORIGIN: str = os.getenv("CORS_ORIGIN", "http://localhost:8000")
 
@@ -208,6 +215,43 @@ def init_db() -> None:
     log.info("SQLite ready at %s", settings.DB_PATH)
 
 
+def prune_old_data(conn: Optional[sqlite3.Connection] = None) -> Dict[str, int]:
+    """
+    Delete metrics and alerts older than RETENTION_DAYS.
+
+    Pass an existing connection to run inside the caller's transaction;
+    otherwise a connection is opened and committed here.
+    """
+    if settings.RETENTION_DAYS <= 0:
+        return {"metrics_deleted": 0, "alerts_deleted": 0}
+
+    cutoff = iso(utcnow() - timedelta(days=settings.RETENTION_DAYS))
+    owns_conn = conn is None
+    if conn is None:
+        conn = get_db()
+    try:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        alerts_deleted = conn.execute(
+            "DELETE FROM alerts WHERE created_at < ?", (cutoff,)
+        ).rowcount
+        metrics_deleted = conn.execute(
+            "DELETE FROM metrics WHERE collected_at < ?", (cutoff,)
+        ).rowcount
+        if owns_conn:
+            conn.commit()
+    finally:
+        if owns_conn:
+            conn.close()
+
+    if metrics_deleted or alerts_deleted:
+        log.info(
+            "Retention pruned %d metric row(s) and %d alert row(s) older than %s",
+            metrics_deleted, alerts_deleted, cutoff,
+        )
+    return {"metrics_deleted": metrics_deleted, "alerts_deleted": alerts_deleted}
+
+
 # ---------------------------------------------------------------------------
 # Pydantic models (validation for incoming payloads)
 # ---------------------------------------------------------------------------
@@ -256,11 +300,13 @@ class ProcessEntry(BaseModel):
 
 
 class MetricIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     hostname: str = Field(default="unknown", max_length=255)
     timestamp: Optional[str] = None
-    cpu: CPUBlock = CPUBlock()
-    memory: MemoryBlock = MemoryBlock()
-    disk: DiskBlock = DiskBlock()
+    cpu: CPUBlock
+    memory: MemoryBlock
+    disk: DiskBlock
     uptime: UptimeBlock = UptimeBlock()
     load_average: LoadBlock = LoadBlock()
     top_processes: List[ProcessEntry] = Field(default_factory=list, max_length=50)
@@ -310,6 +356,71 @@ def _recent_alert_exists(
         (metric, hostname, since_iso),
     ).fetchone()
     return row is not None
+
+
+def check_host_down(
+    conn: sqlite3.Connection, exclude_hostname: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """
+    Create a host_down alert for each host whose latest sample is older than
+    HOST_DOWN_SECONDS, subject to the alert cooldown. Returns created alerts;
+    the caller commits the transaction.
+    """
+    if settings.HOST_DOWN_SECONDS <= 0:
+        return []
+
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+
+    now = utcnow()
+    stale_before = iso(now - timedelta(seconds=settings.HOST_DOWN_SECONDS))
+    cooldown_since = iso(now - timedelta(seconds=settings.ALERT_COOLDOWN_SECONDS))
+    rows = conn.execute(
+        """SELECT hostname, MAX(collected_at) AS last_seen
+           FROM metrics
+           WHERE hostname NOT LIKE '%-spike'
+           GROUP BY hostname
+           HAVING MAX(collected_at) < ?""",
+        (stale_before,),
+    ).fetchall()
+
+    created: List[Dict[str, Any]] = []
+    for row in rows:
+        hostname = row["hostname"]
+        if exclude_hostname is not None and hostname == exclude_hostname:
+            continue
+        if settings.ALERT_COOLDOWN_SECONDS > 0 and _recent_alert_exists(
+            conn, "host_down", hostname, cooldown_since
+        ):
+            continue
+
+        last_seen = row["last_seen"]
+        message = (
+            f"Host {hostname} has not reported for more than "
+            f"{settings.HOST_DOWN_SECONDS}s (last seen {last_seen})"
+        )
+        created_at = iso(now)
+        cursor = conn.execute(
+            """INSERT INTO alerts (metric_id, hostname, metric, value, threshold, message, severity, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                None, hostname, "host_down", float(settings.HOST_DOWN_SECONDS),
+                float(settings.HOST_DOWN_SECONDS), message, "critical", created_at,
+            ),
+        )
+        created.append(
+            {
+                "id": cursor.lastrowid,
+                "metric": "host_down",
+                "value": float(settings.HOST_DOWN_SECONDS),
+                "threshold": float(settings.HOST_DOWN_SECONDS),
+                "message": message,
+                "severity": "critical",
+                "hostname": hostname,
+                "created_at": created_at,
+            }
+        )
+    return created
 
 
 def evaluate_alerts(
@@ -370,10 +481,14 @@ async def notify_telegram(alerts: List[Dict[str, Any]], snap: MetricIn) -> None:
     if not alerts or not settings.telegram_enabled:
         return
 
-    lines = ["🚨 <b>Server health alert</b>", f"<b>Host:</b> {snap.hostname}", ""]
+    lines = [
+        "🚨 <b>Server health alert</b>",
+        f"<b>Host:</b> {html.escape(str(snap.hostname))}",
+        "",
+    ]
     for a in alerts:
         icon = "🔴" if a["severity"] == "critical" else "🟠"
-        lines.append(f"{icon} {a['message']}")
+        lines.append(f"{icon} {html.escape(str(a['message']))}")
     lines += ["", f"CPU {snap.cpu.usage_percent:.1f}% · RAM {snap.memory.usage_percent:.1f}% · Disk {snap.disk.usage_percent:.1f}%"]
     text = "\n".join(lines)
 
@@ -450,6 +565,7 @@ def row_to_alert(row: sqlite3.Row) -> Dict[str, Any]:
         "threshold": row["threshold"],
         "message": row["message"],
         "severity": row["severity"],
+        "acknowledged": bool(row["acknowledged"]),
         "created_at": row["created_at"],
     }
 
@@ -460,6 +576,7 @@ def row_to_alert(row: sqlite3.Row) -> Dict[str, Any]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    prune_old_data()
     if settings.telegram_enabled:
         log.info("Telegram notifications enabled")
     else:
@@ -492,7 +609,7 @@ async def sqlite_error_handler(request: Request, exc: sqlite3.Error):
     log.error("Database error on %s: %s", request.url.path, exc)
     return JSONResponse(
         status_code=503,
-        content={"detail": "Database temporarily unavailable", "error": str(exc)},
+        content={"detail": "Database unavailable"},
     )
 
 
@@ -516,14 +633,18 @@ async def create_metric(payload: MetricIn) -> Dict[str, Any]:
     ram = float(payload.memory.usage_percent)
     disk = float(payload.disk.usage_percent)
     collected_at = payload.timestamp or iso()
-    # Normalise arbitrary client timestamps into our canonical format.
+    now = utcnow()
+    # Normalise arbitrary client timestamps into our canonical format, and
+    # clamp far-future values (clock skew / bad clients) to server time.
     try:
         parsed = datetime.fromisoformat(collected_at.replace("Z", "+00:00"))
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
+        if parsed > now + timedelta(minutes=5):
+            parsed = now
         collected_at = iso(parsed)
     except (ValueError, AttributeError):
-        collected_at = iso()
+        collected_at = iso(now)
 
     top = [p.model_dump() for p in payload.top_processes][:10]
     services = {str(k): str(v) for k, v in payload.services.items()} if payload.services else {}
@@ -545,6 +666,8 @@ async def create_metric(payload: MetricIn) -> Dict[str, Any]:
         )
         metric_id = cursor.lastrowid
         new_alerts = evaluate_alerts(conn, metric_id, payload, cpu, ram, disk)
+        check_host_down(conn, exclude_hostname=payload.hostname)
+        prune_old_data(conn)
         conn.commit()
 
     if new_alerts:
@@ -609,24 +732,30 @@ HISTORY_FIELDS = ("id", "timestamp", "cpu", "ram", "disk", "load_1")
 EXPORT_FIELDS = (*HISTORY_FIELDS, "hostname")
 
 
-def recent_metrics(limit: int) -> tuple[int, list[sqlite3.Row]]:
+def recent_metrics(
+    limit: int, hostname: Optional[str] = None
+) -> tuple[int, list[sqlite3.Row]]:
     """Fetch the newest bounded window and return it in chronological order."""
     limit = max(1, min(limit, settings.HISTORY_LIMIT_MAX))
-    with closing(get_db()) as conn:
-        rows = conn.execute(
-            """SELECT id, collected_at AS timestamp, cpu_percent AS cpu,
+    query = """SELECT id, collected_at AS timestamp, cpu_percent AS cpu,
                       ram_percent AS ram, disk_percent AS disk, load_1, hostname
-               FROM metrics ORDER BY collected_at DESC, id DESC LIMIT ?""",
-            (limit,),
-        ).fetchall()
+               FROM metrics"""
+    params: list[Any] = []
+    if hostname is not None:
+        query += " WHERE hostname = ?"
+        params.append(hostname)
+    query += " ORDER BY collected_at DESC, id DESC LIMIT ?"
+    params.append(limit)
+    with closing(get_db()) as conn:
+        rows = conn.execute(query, params).fetchall()
     rows.reverse()
     return limit, rows
 
 
 @app.get("/api/metrics/history")
-def metrics_history(limit: int = 30) -> Dict[str, Any]:
+def metrics_history(limit: int = 30, hostname: Optional[str] = None) -> Dict[str, Any]:
     """Return the recent time series for charting, oldest to newest."""
-    limit, rows = recent_metrics(limit)
+    limit, rows = recent_metrics(limit, hostname=hostname)
     points = [{field: row[field] for field in HISTORY_FIELDS} for row in rows]
     return {"status": "ok", "count": len(points), "limit": limit, "data": points}
 
@@ -677,6 +806,25 @@ async def list_alerts(limit: int = 50, hours: int = 24) -> Dict[str, Any]:
             (since, limit),
         ).fetchall()
     return {"status": "ok", "count": len(rows), "data": [row_to_alert(r) for r in rows]}
+
+
+@app.post("/api/alerts/{alert_id}/ack", dependencies=[Depends(require_api_key)])
+async def acknowledge_alert(alert_id: int) -> Dict[str, Any]:
+    """Mark an alert as acknowledged."""
+    with closing(get_db()) as conn:
+        cursor = conn.execute(
+            "UPDATE alerts SET acknowledged = 1 WHERE id = ?", (alert_id,)
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        conn.commit()
+        row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+    return {
+        "status": "ok",
+        "id": alert_id,
+        "acknowledged": True,
+        "alert": row_to_alert(row),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -795,18 +943,23 @@ async def health() -> Dict[str, Any]:
     """Liveness/readiness probe used by Docker healthchecks and cron monitors."""
     try:
         with closing(get_db()) as conn:
+            check_host_down(conn)
+            conn.commit()
             total = conn.execute("SELECT COUNT(*) AS c FROM metrics").fetchone()["c"]
             alerts = conn.execute("SELECT COUNT(*) AS c FROM alerts").fetchone()["c"]
         return {
             "status": "ok",
-            "database": str(settings.DB_PATH),
             "metrics_stored": total,
             "alerts_stored": alerts,
             "telegram_enabled": settings.telegram_enabled,
             "time": iso(),
         }
     except sqlite3.Error as exc:
-        return JSONResponse(status_code=503, content={"status": "error", "detail": str(exc)})
+        log.error("Database error on /api/health: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "detail": "Database unavailable"},
+        )
 
 
 # ---------------------------------------------------------------------------
